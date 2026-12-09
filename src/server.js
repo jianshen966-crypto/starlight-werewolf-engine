@@ -358,7 +358,8 @@ async function startGame(req, res, { human = false, seat = 1 } = {}) {
 }
 
 function serveStatic(req, res, urlPath) {
-  const rel = urlPath === "/" ? "child.html" : urlPath.replace(/^\/+/, "");
+  const rel =
+    urlPath === "/" ? "child.html" : urlPath === "/watch" || urlPath === "/watch/" ? "index.html" : urlPath.replace(/^\/+/, "");
   const file = path.join(PUBLIC_DIR, rel);
   if (!file.startsWith(PUBLIC_DIR)) return send(res, 403, "forbidden");
   fs.readFile(file, (err, buf) => {
