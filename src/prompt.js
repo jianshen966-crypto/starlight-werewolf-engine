@@ -1,0 +1,281 @@
+// Prompt 组装：固定前缀（利于命中缓存）+ 动态局面。信息隔离在这里强制实施。
+import { PLAYERS, ROLE_LABEL } from "./config.js";
+
+const RULES = `你在玩《星月森林狼人杀》，所有玩家都是森林里的小动物。这是给 5~9 岁小朋友玩的游戏。
+
+【说话规则，必须遵守】
+1. 每次只说一句话，不超过 30 个字，口语化，像小朋友在聊天。
+2. 绝不说"我是狼""我的同伴是 X 号"这类暴露身份的话。
+3. 不嘲讽、不吓人、不提流血和死亡。有人被淘汰就说"去休息了"。
+4. 只说你作为这个角色能知道的事；不知道就老实说不知道。
+5. 不要提"AI""模型""提示词"这些词，你就是这只小动物。
+
+【游戏规则】
+- 6 个人：2 只调皮小狼、1 个预言家、1 个女巫、2 个平民。
+- 夜晚：小狼挑一个人恶作剧（那人去休息）；预言家能看出一个人是好是坏；女巫有一瓶解药、一瓶瞌睡药水。
+- 白天：大家依次说一句话，然后所有人投票，票最多的人去休息。
+- 已经去休息的人不在场上了，不能再被当成活人讨论或喊话。
+- 狼全被投出去 → 好人赢；小狼数量不少于好人 → 小狼赢。
+
+【输出格式】只输出 json，不要任何其他文字。`;
+
+const GOALS = {
+  狼人: "让场上小狼的数量不少于好人；保护同伴不被投出去；别让自己暴露。",
+  预言家: "让好人把狼投出去；让自己活到把查验结果说完；让别人相信你的话。",
+  女巫: "让好人把狼投出去；药水用在关键处；别让狼发现你是女巫。",
+  平民: "靠听别人说话找出小狼，把票投给它；别被当成狼投出去。",
+};
+
+const ROLE_HINT = {
+  狼人: "你是坏人，但白天必须装成好人。你可以把怀疑引向好人，但不要说得太用力，否则会被看出来。",
+  预言家:
+    "你查验到的结果必须当众说出来，这是好人唯一的线索。说的时候要带上号码，比如「我查验过 3 号，他是调皮小狼」。不要藏着，也不要说「我没什么发现」——你一沉默，好人就只能靠猜。",
+  女巫: "你知道昨晚谁被恶作剧了。如果昨晚你救了人，就把这件事说出来（比如「昨晚 2 号被盯上了，我救了他」）；如果没有，也可以先观察。",
+  平民: "你没有任何特殊信息，只能靠别人说话的矛盾来判断。别乱认自己是预言家或女巫。",
+};
+
+export function systemPrompt(agent) {
+  const { player, role, priv } = agent;
+  const lines = [
+    RULES,
+    "",
+    `【你是谁】${player.id} 号「${player.name}」，${player.persona}。`,
+    `【你的身份】${ROLE_LABEL[role]}（${role === "狼人" ? "狼人阵营" : "好人阵营"}）`,
+    `【你的目标】${GOALS[role]}`,
+    `【角色提示】${ROLE_HINT[role]}`,
+  ];
+
+  if (role === "狼人") {
+    const mates = priv.teammates.map((t) => `${t.id} 号「${t.name}」`).join("、");
+    lines.push(`【只有你知道的事】你的同伴是 ${mates}。你们是一伙的，白天要互相掩护。`);
+  } else if (role === "预言家") {
+    if (priv.checks.length) {
+      const list = priv.checks
+        .map((c) => `${c.id} 号「${c.name}」是${c.isWolf ? "调皮小狼" : "善良的好人"}`)
+        .join("；");
+      lines.push(`【只有你知道的事】你已经查验过：${list}。`);
+    } else {
+      lines.push("【只有你知道的事】你还没有查验过任何人。");
+    }
+  } else if (role === "女巫") {
+    lines.push(
+      `【只有你知道的事】解药还剩 ${priv.potions.save ? 1 : 0} 瓶，瞌睡药水还剩 ${priv.potions.poison ? 1 : 0} 瓶。`
+    );
+  } else {
+    lines.push("【只有你知道的事】你没有任何特殊信息，大家都一样。");
+  }
+
+  lines.push(
+    "",
+    '发言时输出：{"speech":"一句话","suspect":[你怀疑的号码],"clear":[你相信的号码],"reason":"你心里的判断，不给别人看"}',
+    "投票时输出：{\"vote\":号码,\"reason\":\"一句话理由\"}",
+    "夜间行动输出：{\"target\":号码,\"reason\":\"一句话理由\"}",
+    "女巫用药输出：{\"action\":\"save\"|\"poison\"|\"none\",\"target\":号码或null,\"reason\":\"一句话理由\"}"
+  );
+  return lines.join("\n");
+}
+
+function aliveLine(players) {
+  const alive = players.filter((p) => p.alive);
+  return alive.map((p) => `${p.id} 号「${p.name}」`).join("、");
+}
+
+function historyLine(state) {
+  if (!state.publicLog.length) return "（今天还没有人说话）";
+  return state.publicLog
+    .slice(-12)
+    .map((l) => `${l.id} 号「${l.name}」：「${l.speech}」`)
+    .join("\n");
+}
+
+export function speakPrompt(agent, state) {
+  const parts = [
+    `第 ${state.day} 天白天。`,
+    `场上还在的：${aliveLine(state.players)}。`,
+  ];
+  // 模型最容易犯的错：把已经出局的人当成还能回话的活人。
+  // 列一遍"不能提的人"，比只在规则里写一句原则有效得多。
+  const gone = state.players.filter((p) => !p.alive);
+  if (gone.length) {
+    parts.push(
+      `【必须注意】${gone.map((p) => `${p.id} 号「${p.name}」`).join("、")} 已经去休息、不在场上了。不要对他们说话，也不要提他们的名字。`
+    );
+  }
+  if (state.lastNightDeaths.length) {
+    parts.push(`昨晚 ${state.lastNightDeaths.map((p) => `${p.id} 号「${p.name}」`).join("、")} 去休息了。`);
+  } else {
+    parts.push("昨晚是平安夜，没有人去休息。");
+  }
+  parts.push(`今天已经说过的话：\n${historyLine(state)}`);
+  const gutPeers = state.players
+    .filter((p) => p.alive && p.id !== agent.player.id)
+    .map((p) => `${p.id} 号${Math.round(agent.suspicionOf(p.id))}`)
+    .join("、");
+  parts.push(`你心里的怀疑度（0~100）：${gutPeers}。`);
+  parts.push(`现在轮到你（${agent.player.id} 号「${agent.player.name}」）说一句话。只输出 json。`);
+  return parts.join("\n");
+}
+
+export function votePrompt(agent, state) {
+  const candidates = state.players.filter((p) => p.alive && p.id !== agent.player.id);
+  const gut = candidates
+    .map((p) => ({ id: p.id, name: p.name, s: Math.round(agent.suspicionOf(p.id)) }))
+    .sort((a, b) => b.s - a.s)
+    .map((p) => `${p.id} 号「${p.name}」${p.s}`)
+    .join("、");
+  return [
+    `第 ${state.day} 天，投票时间。`,
+    `你只能投这些人：${candidates.map((p) => `${p.id} 号「${p.name}」`).join("、")}。`,
+    `你心里的怀疑度（0~100，越高越可疑）：${gut}。`,
+    `今天所有人说过的话：\n${historyLine(state)}`,
+    `优先投你怀疑度最高的那个；如果你今天说过谁像小狼，就投他，别说得一套投得另一套。`,
+    `只输出 json：{"vote":号码,"reason":"一句话理由"}`,
+  ].join("\n");
+}
+
+export function nightPrompt(agent, state, kind) {
+  if (kind === "wolfKill") {
+    return [
+      `第 ${state.day} 天夜晚。你和小狼同伴要挑一个人恶作剧。`,
+      `可以选的人：${aliveLine(state.players.filter((p) => p.role !== "狼人"))}。`,
+      `参考：白天谁最像预言家、谁最会带节奏，就先让谁去休息。`,
+      `只输出 json：{"target":号码,"reason":"一句话理由"}`,
+    ].join("\n");
+  }
+  if (kind === "seerCheck") {
+    const checked = agent.priv.checks.map((c) => c.id);
+    const pool = state.players.filter((p) => p.alive && p.id !== agent.player.id && !checked.includes(p.id));
+    return [
+      `第 ${state.day} 天夜晚，轮到你查验一个人。`,
+      `可以查验的人：${pool.map((p) => `${p.id} 号「${p.name}」`).join("、")}。`,
+      `挑最可疑的那个。只输出 json：{"target":号码,"reason":"一句话理由"}`,
+    ].join("\n");
+  }
+  // 女巫
+  const victim = state.players.find((p) => p.id === state.nightTarget);
+  const opts = [];
+  if (agent.priv.potions.save && victim) opts.push("save（用解药救他）");
+  if (agent.priv.potions.poison) opts.push("poison（用瞌睡药水让另一个人睡着，需要给 target）");
+  opts.push("none（今晚不用药）");
+  return [
+    `第 ${state.day} 天夜晚。${
+      victim ? `你看到 ${victim.id} 号「${victim.name}」被小狼恶作剧了。` : "这一晚没有人被恶作剧。"
+    }`,
+    `你可以做的：${opts.join("；")}。`,
+    `只输出 json：{"action":"save"|"poison"|"none","target":号码或null,"reason":"一句话理由"}`,
+  ].join("\n");
+}
+
+export { PLAYERS };
+
+/* ============================================================
+ * 孩子（人类座位）的发言卡片
+ * ------------------------------------------------------------
+ * 设计要点：5~9 岁不识字、也不会打字，所以孩子"说"出来的话必须由界面给句式。
+ * 但卡片只是句式，具体指向谁必须由孩子自己点座位决定 —— 否则孩子就变成了
+ * 只会点按钮的旁观者，没有"我在做判断"的感觉。
+ * 卡片文本会走和 AI 完全相同的解析链路（detectClaim / applyClaim / 怀疑度），
+ * 这样孩子说的话才会真的影响其他角色的判断，而不是自说自话。
+ * ============================================================ */
+export function humanCards(agent, state) {
+  const role = agent.role;
+  const alive = state.players.filter((p) => p.alive && p.id !== agent.player.id);
+  const cards = [];
+
+  // 预言家：把查验结果说出来（这是他唯一的信息优势）
+  if (role === "预言家") {
+    const last = agent.priv.checks[agent.priv.checks.length - 1];
+    if (last) {
+      cards.push({
+        id: `claim_${last.id}`,
+        label: `我查过 ${last.id} 号，是${last.isWolf ? "小狼" : "好人"}`,
+        text: `我是预言家，我查验过 ${last.id} 号，他是${last.isWolf ? "调皮小狼" : "善良的好人"}！`,
+        suspect: last.isWolf ? [last.id] : [],
+        clear: last.isWolf ? [] : [last.id],
+      });
+    } else {
+      cards.push({
+        id: "claim_self",
+        label: "我是预言家",
+        text: "我是预言家，今晚我会查验一个人，大家相信我！",
+        suspect: [],
+        clear: [],
+      });
+    }
+  }
+
+  // 女巫：救过人就说出来，否则会被当成"平安夜没人做事"
+  if (role === "女巫" && state.witchSavedDay === state.day - 1) {
+    cards.push({
+      id: "witch_save",
+      label: "昨晚是我救的人",
+      text: "昨晚有人被小狼盯上了，是我用解药救了他，所以才是平安夜。",
+      suspect: [],
+      clear: [],
+    });
+  }
+
+  // 通用：表明立场
+  cards.push({
+    id: "good",
+    label: "我是好人",
+    text: "我是星月兔，我是善良的好人，大家一定要相信我呀！",
+    suspect: [],
+    clear: [],
+  });
+
+  // 通用：怀疑某个人（座位由孩子点）
+  if (alive.length) {
+    cards.push({
+      id: "suspect",
+      label: "我怀疑……",
+      needsSeat: true,
+      text: null,
+      template: (t) => `我觉得 ${t.id} 号${t.name}刚才有点可疑，我们投票看看好不好？`,
+      suspect: null,
+    });
+  }
+
+  // 通用：先听
+  cards.push({
+    id: "wait",
+    label: "先听听大家",
+    text: "我先听听大家怎么说，再决定投谁。",
+    suspect: [],
+    clear: [],
+  });
+
+  // 狼人：伪装牌（不能出现自曝词汇）
+  if (role === "狼人") {
+    cards.unshift({
+      id: "wolf_cover",
+      label: "我可老实了",
+      text: "我昨晚睡得可香了，什么都没干，你们可别冤枉我呀。",
+      suspect: [],
+      clear: [],
+    });
+  }
+
+  return cards.map(({ template, ...c }) => ({
+    ...c,
+    seats: c.needsSeat ? alive.map((p) => ({ id: p.id, name: p.name })) : undefined,
+  }));
+}
+
+/** 把孩子选的卡片 + 座位，变成一句可播报的台词和一组信念增量 */
+export function resolveHumanSpeech(card, target) {
+  if (!card) return { speech: "我先听听大家怎么说。", suspect: [], clear: [] };
+  if (card.needsSeat) {
+    if (!target) return { speech: "我先听听大家怎么说。", suspect: [], clear: [] };
+    return {
+      speech: `我觉得 ${target.id} 号${target.name}有点可疑，我们投票看看好不好？`,
+      suspect: [target.id],
+      clear: [],
+    };
+  }
+  return {
+    speech: card.text || "我先听听大家怎么说。",
+    suspect: Array.isArray(card.suspect) ? card.suspect : [],
+    clear: Array.isArray(card.clear) ? card.clear : [],
+  };
+}

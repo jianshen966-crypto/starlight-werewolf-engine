@@ -1,0 +1,14 @@
+{
+  "name": "starlight-werewolf-engine",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "星月森林狼人杀 · DeepSeek 目标驱动智能体：命令行验证 + 单端口 HTTP 观战服务",
+  "scripts": {
+    "start": "node src/server.js",
+    "serve": "PORT=8891 node src/server.js",
+    "play": "node src/cli.js --games 1",
+    "play3": "node src/cli.js --games 3",
+    "mock": "node src/cli.js --games 1 --mock"
+  }
+}

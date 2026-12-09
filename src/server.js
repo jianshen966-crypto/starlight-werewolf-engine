@@ -1,0 +1,520 @@
+#!/usr/bin/env node
+// 单端口 HTTP 服务：把 DeepSeek 编排层搬到云端，平板只跟这个服务说话，key 永远不出服务器
+import "./env.node.js"; // 必须是第一行：先把 .env 灌进注册表
+
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { playGame } from "./game.js";
+import { hasKey, stats, costCNY } from "./llm.js";
+import { CONFIG } from "./config.js";
+import { env, envInfo, maskKey, looksPlaceholder } from "./env.js";
+import { synth, prefetch, voiceForSeat, ttsHealth } from "./tts.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PUBLIC_DIR = path.join(__dirname, "..", "public");
+
+const PORT = Number(env("PORT", "3000")) || 3000;
+const MAX_PER_HOUR = Number(env("WOLF_MAX_GAMES_PER_HOUR", "12")); // 全局每小时局数上限（护住余额）
+const MAX_PER_IP_HOUR = Number(env("WOLF_MAX_PER_IP_HOUR", "4")); // 单个来源每小时局数上限
+const GAME_TTL_MS = 30 * 60 * 1000;
+// 等孩子做决定的最长时间。给足（小朋友会犹豫），但不能无限等
+const ASK_TIMEOUT_MS = Number(env("WOLF_ASK_TIMEOUT_MS", "180000"));
+
+const keyReady = hasKey() && !looksPlaceholder(env("DEEPSEEK_API_KEY"));
+const mode = keyReady ? "model" : "mock";
+
+/** 固定旁白：孩子版页面上那几句上帝台词，也走服务端音色 */
+const NARRATION = {
+  night: "天黑请闭眼，星月森林进入梦乡啦。",
+  wolf: "调皮小狼请睁眼，商量一下今晚想和谁恶作剧。",
+  seer: "预言家请睁眼，选一位小伙伴看看他的真实身份吧。",
+  witch: "女巫请睁眼，今晚有人被小狼恶作剧了，要使用神奇药水吗？",
+  dawnSafe: "天亮了！昨晚是个平安夜，大家全都安然无恙。",
+  dawnOut: "天亮了！昨晚有小伙伴中了小狼的瞌睡魔法，暂时去休息啦。",
+  day: "现在进入白天讨论时间，大家轮流说说自己的发现吧。",
+  turn: "轮到你发言啦！点下面的一张卡片说一句话吧。",
+  vote: "讨论结束，请点击你最怀疑的小伙伴，投出关键一票！",
+  voteHint: "想好了就点一下小伙伴的头像，你的这一票很重要哦。",
+  winGood: "太棒啦！所有调皮小狼都被找出来了，森林好人阵营获得胜利！",
+  winWolf: "调皮小狼赢得啦！没关系，我们再来一局，下次一定能抓到它们！",
+  timeout: "我先帮你做了一个选择，下次要快一点哦。",
+  yourOut: "你去休息啦，别担心，还能看看大家接下来怎么说。",
+};
+const NARRATION_TEXTS = new Set(Object.values(NARRATION));
+
+/** 内存态：一局一条记录，事件流随手广播给 SSE 订阅者 */
+const games = new Map();
+const hourStamps = []; // 全局开局时间戳
+const ipStamps = new Map(); // ip → 时间戳数组
+let runningId = null;
+
+const nowIso = () => new Date().toISOString();
+const rid = () => Math.random().toString(36).slice(2, 10);
+
+function prune() {
+  const cutoff = Date.now() - GAME_TTL_MS;
+  for (const [id, g] of games) {
+    if (g.createdAt < cutoff) {
+      if (g.pending && g.pending.resolve) g.pending.resolve(null);
+      games.delete(id);
+    }
+  }
+  while (hourStamps.length && hourStamps[0] < Date.now() - 3600_000) hourStamps.shift();
+  for (const [ip, arr] of ipStamps) {
+    const keep = arr.filter((t) => t > Date.now() - 3600_000);
+    if (keep.length) ipStamps.set(ip, keep);
+    else ipStamps.delete(ip);
+  }
+}
+
+function clientIp(req) {
+  const f = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
+  return f || req.socket.remoteAddress || "unknown";
+}
+
+function send(res, code, body, headers = {}) {
+  const data = typeof body === "string" ? body : JSON.stringify(body);
+  res.writeHead(code, {
+    "Content-Type": typeof body === "string" ? "text/plain; charset=utf-8" : "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    ...headers,
+  });
+  res.end(data);
+}
+
+function readBody(req) {
+  return new Promise((resolve) => {
+    let raw = "";
+    req.on("data", (c) => {
+      raw += c;
+      if (raw.length > 64 * 1024) raw = raw.slice(0, 64 * 1024);
+    });
+    req.on("end", () => {
+      try {
+        resolve(raw ? JSON.parse(raw) : {});
+      } catch {
+        resolve({});
+      }
+    });
+  });
+}
+
+function snapshot(g) {
+  return {
+    id: g.id,
+    status: g.status,
+    mode: g.mode,
+    kind: g.kind,
+    seat: g.seat,
+    startedAt: g.startedAt,
+    phase: g.phase,
+    events: g.events,
+    pending: g.pending ? g.pending.payload : null,
+    result: g.result,
+  };
+}
+
+function broadcast(g, payload) {
+  const line = `data: ${JSON.stringify(payload)}\n\n`;
+  for (const res of g.listeners) {
+    try {
+      res.write(line);
+    } catch {
+      g.listeners.delete(res);
+    }
+  }
+}
+
+/** 轮到孩子时，先念一句"该你做什么"，不识字也能听懂 */
+function askNarration(payload) {
+  switch (payload.type) {
+    case "wolfKill":
+      return "小狼请决定，今晚要让谁去休息？点一下你想选的小伙伴吧。";
+    case "seerCheck":
+      return "选一位小伙伴，看看他到底是好人还是小狼吧。";
+    case "witch":
+      if (payload.victim)
+        return `被小狼恶作剧的是 ${payload.victim}号 ${payload.victimName}。你要用解药救他吗？`;
+      return "今晚没有人被恶作剧，你要用瞌睡药水吗？";
+    case "speak":
+      return "轮到你发言啦！点下面的一张卡片，选一句话说说吧。";
+    case "vote":
+      return "讨论结束，请点一下你最怀疑的小伙伴，投出关键的一票！";
+    default:
+      return null;
+  }
+}
+
+/** 把孩子该做的决定挂起，等 /act 送答案；超时返回 null 让 AI 兜底 */
+function makeAsker(g) {
+  return (payload) =>
+    new Promise((resolve) => {
+      const nar = askNarration(payload);
+      if (nar) {
+        g.spoken.add(nar);
+        prefetch(nar, "narrator");
+      }
+      const full = nar ? { ...payload, say: nar, voice: "narrator" } : payload;
+      if (g.pending && g.pending.resolve) g.pending.resolve(null);
+
+      // 关键：ask 必须进事件流。它可能比 SSE 连上还早（开局第一夜只要一秒），
+      // 只 broadcast 不存档的话，客户端连上时这一步已经过去了，孩子会白白等到超时。
+      // 注意字段顺序：full 里带着动作类型（wolfKill/seerCheck/speak/vote），
+      // 必须放在展开之后覆盖成 "ask"，动作类型改放 kind，否则客户端判断不到这一步。
+      const askEv = { ...full, type: "ask", kind: payload.type, deadline: Date.now() + ASK_TIMEOUT_MS };
+
+      const timer = setTimeout(() => {
+        if (g.pending && g.pending.timer === timer) {
+          g.pending = null;
+          askEv.done = true;
+          broadcast(g, { type: "ask_timeout", kind: payload.type });
+          resolve(null);
+        }
+      }, ASK_TIMEOUT_MS);
+      g.pending = {
+        payload: full,
+        timer,
+        askEv,
+        resolve: (v) => {
+          clearTimeout(timer);
+          askEv.done = true;
+          if (g.pending && g.pending.timer === timer) g.pending = null;
+          resolve(v);
+        },
+      };
+      g.events.push(askEv);
+      broadcast(g, askEv);
+    });
+}
+
+/**
+ * 把事件翻译成「要念给孩子听的那句话」。
+ * 统一在服务端产出，前端只负责播 —— 这样语音白名单和文案永远对得上，
+ * 也不会出现"页面显示一句、喇叭里念另一句"。
+ */
+function narrationFor(ev) {
+  switch (ev.type) {
+    case "deal": {
+      if (ev.humanSeat == null) return null;
+      const me = (ev.players || []).find((p) => p.id === ev.humanSeat);
+      if (!me || !me.role) return null;
+      const intro =
+        {
+          预言家: "你是预言家！今晚你可以选一位小伙伴，看看他到底是好人还是小狼。",
+          女巫: "你是女巫！你有一瓶解药，还有一瓶瞌睡药水，要省着用哦。",
+          狼人: "你是调皮小狼！今晚你和同伴一起，选一位小伙伴去恶作剧。",
+          平民: "你是平民，没有特殊能力，但你的眼睛和耳朵就是最好的武器。",
+        }[me.role] || "";
+      return intro ? { text: intro, voice: "narrator" } : null;
+    }
+    case "phase":
+      return ev.phase === "night"
+        ? { text: NARRATION.night, voice: "narrator" }
+        : { text: NARRATION.day, voice: "narrator" };
+    case "dawn": {
+      if (!ev.deaths || !ev.deaths.length) return { text: NARRATION.dawnSafe, voice: "narrator" };
+      const names = ev.deaths.map((d) => `${d.id}号 ${d.name}`).join("、");
+      return { text: `天亮啦。昨晚 ${names} 中了瞌睡魔法，先去休息啦。`, voice: "narrator" };
+    }
+    case "seer":
+      if (!ev.human) return null;
+      return {
+        text: `你查验的是 ${ev.targetId}号 ${ev.targetName}，他是${ev.isWolf ? "调皮小狼" : "善良的好人"}！`,
+        voice: "narrator",
+      };
+    case "witch":
+      if (!ev.human) return null;
+      if (ev.action === "save") return { text: "好的，你用解药救了他。", voice: "narrator" };
+      if (ev.action === "poison") return { text: "好的，今晚他会睡着。", voice: "narrator" };
+      return { text: "好的，今晚先不用药水。", voice: "narrator" };
+    case "out":
+      return {
+        text: `${ev.id}号 ${ev.name} 被大家投票去休息了，他的身份是${ev.roleLabel}！`,
+        voice: "narrator",
+      };
+    case "result":
+      return {
+        text: ev.winner === "good" ? NARRATION.winGood : ev.winner === "wolf" ? NARRATION.winWolf : "这一局谁也没赢，平局啦。",
+        voice: "narrator",
+      };
+    default:
+      return null;
+  }
+}
+
+async function startGame(req, res, { human = false, seat = 1 } = {}) {
+  prune();
+
+  const ip = clientIp(req);
+  const ipCount = (ipStamps.get(ip) || []).length;
+
+  if (runningId) {
+    const g = games.get(runningId);
+    send(res, 429, {
+      error: "busy",
+      message: "台上一局还没演完，稍等一下再开。",
+      runningId,
+      phase: g ? g.phase : "unknown",
+    });
+    return;
+  }
+  if (hourStamps.length >= MAX_PER_HOUR) {
+    send(res, 429, { error: "quota_hour", message: `这一小时已经演了 ${MAX_PER_HOUR} 局，歇一会儿再来（护住额度）。` });
+    return;
+  }
+  if (ipCount >= MAX_PER_IP_HOUR) {
+    send(res, 429, { error: "quota_ip", message: `同一台设备每小时最多 ${MAX_PER_IP_HOUR} 局，过会儿再来。` });
+    return;
+  }
+
+  const id = rid();
+  const g = {
+    id,
+    kind: human ? "human" : "watch",
+    seat: human ? Number(seat) : null,
+    status: "running",
+    mode,
+    phase: "deal",
+    createdAt: Date.now(),
+    startedAt: nowIso(),
+    events: [],
+    listeners: new Set(),
+    pending: null,
+    spoken: new Set(),
+    result: null,
+  };
+  games.set(id, g);
+  runningId = id;
+  hourStamps.push(Date.now());
+  ipStamps.set(ip, [...(ipStamps.get(ip) || []), Date.now()]);
+
+  const before = { ...stats };
+  send(res, 201, { id, mode, model: CONFIG.model, kind: g.kind, seat: g.seat });
+
+  // 后台跑，事件实时广播；HTTP 请求本身立刻返回，平板上用 SSE 追进度
+  (async () => {
+    try {
+      const out = await playGame({
+        quiet: true,
+        humanSeat: g.seat,
+        askHuman: human ? makeAsker(g) : null,
+        onEvent: (ev) => {
+          if (ev.type === "phase") g.phase = `${ev.phase}-${ev.day}`;
+          // 台词一产生就先合成，等前端来取时已经在缓存里，听感上几乎无等待
+          if (ev.type === "speech" && ev.speech) {
+            ev.say = ev.speech;
+            ev.voice = `p${ev.id}`;
+            g.spoken.add(ev.speech);
+            prefetch(ev.speech, ev.voice);
+          } else {
+            const nar = narrationFor(ev);
+            if (nar) {
+              ev.say = nar.text;
+              ev.voice = nar.voice;
+              g.spoken.add(nar.text);
+              prefetch(nar.text, nar.voice);
+            }
+          }
+          g.events.push(ev);
+          broadcast(g, ev);
+        },
+      });
+      const delta = {
+        calls: stats.calls - before.calls,
+        ok: stats.ok - before.ok,
+        failed: stats.failed - before.failed,
+        prompt: stats.prompt - before.prompt,
+        completion: stats.completion - before.completion,
+      };
+      g.result = {
+        winner: out.winner,
+        winnerText: out.winnerText,
+        players: out.players.map((p) => ({
+          id: p.id,
+          name: p.name,
+          alive: p.alive,
+          role: g.kind === "watch" || p.id === g.seat ? p.role : undefined,
+        })),
+        audit: out.audit,
+        usage: delta,
+        costCNY: Number(costCNY().cny.toFixed(4)),
+        elapsedMs: Date.now() - g.createdAt,
+      };
+      g.status = "done";
+      g.phase = "done";
+      broadcast(g, { type: "result", ...g.result });
+    } catch (e) {
+      g.status = "error";
+      g.error = e.message;
+      broadcast(g, { type: "error", message: e.message });
+    } finally {
+      if (g.pending && g.pending.resolve) g.pending.resolve(null);
+      runningId = null;
+    }
+  })();
+}
+
+function serveStatic(req, res, urlPath) {
+  const rel = urlPath === "/" ? "child.html" : urlPath.replace(/^\/+/, "");
+  const file = path.join(PUBLIC_DIR, rel);
+  if (!file.startsWith(PUBLIC_DIR)) return send(res, 403, "forbidden");
+  fs.readFile(file, (err, buf) => {
+    if (err) return send(res, 404, "not found");
+    const ext = path.extname(file);
+    const type =
+      ext === ".html"
+        ? "text/html; charset=utf-8"
+        : ext === ".css"
+        ? "text/css; charset=utf-8"
+        : ext === ".js"
+        ? "text/javascript; charset=utf-8"
+        : ext === ".mp3"
+        ? "audio/mpeg"
+        : ext === ".jpg" || ext === ".jpeg"
+        ? "image/jpeg"
+        : ext === ".png"
+        ? "image/png"
+        : "application/octet-stream";
+    res.writeHead(200, { "Content-Type": type, "Cache-Control": "no-cache" });
+    res.end(buf);
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
+  const p = url.pathname;
+
+  if (req.method === "OPTIONS") {
+    res.writeHead(204, { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "content-type" });
+    res.end();
+    return;
+  }
+
+  if (p === "/api/health") {
+    prune();
+    send(res, 200, {
+      ok: true,
+      mode,
+      model: CONFIG.model,
+      hasKey: keyReady,
+      keyMasked: keyReady ? maskKey(env("DEEPSEEK_API_KEY")) : "",
+      keySource: envInfo.loaded ? path.basename(envInfo.loaded) : "环境变量",
+      running: runningId,
+      limits: { perHour: MAX_PER_HOUR, perIpHour: MAX_PER_IP_HOUR, usedLastHour: hourStamps.length },
+      stats: { calls: stats.calls, ok: stats.ok, failed: stats.failed },
+      tts: ttsHealth(),
+    });
+    return;
+  }
+
+  // 观战：6 个角色全 AI
+  if (p === "/api/game" && req.method === "POST") {
+    startGame(req, res, { human: false });
+    return;
+  }
+
+  // 孩子局：1 号位留给孩子
+  if (p === "/api/play" && req.method === "POST") {
+    const body = await readBody(req);
+    startGame(req, res, { human: true, seat: body.seat || 1 });
+    return;
+  }
+
+  // 语音：只允许合成这一局里真实出现过的台词，避免变成免费 TTS 代理
+  if (p === "/api/tts") {
+    const text = String(url.searchParams.get("text") || "").slice(0, 300);
+    const voice = String(url.searchParams.get("voice") || "narrator");
+    const gid = String(url.searchParams.get("gid") || "");
+    const g = gid ? games.get(gid) : null;
+    const allowed = NARRATION_TEXTS.has(text) || (g && g.spoken.has(text));
+    if (!text) return send(res, 400, { error: "empty" });
+    if (!allowed) return send(res, 403, { error: "not_allowed" });
+    try {
+      const buf = await synth(text, voiceForSeat(voice.replace(/^p/, "")) ?? undefined);
+      res.writeHead(200, {
+        "Content-Type": "audio/mpeg",
+        "Content-Length": buf.length,
+        "Cache-Control": "public, max-age=86400",
+      });
+      res.end(buf);
+    } catch (e) {
+      send(res, 502, { error: "tts_failed", message: e.message });
+    }
+    return;
+  }
+
+  const act = p.match(/^\/api\/game\/([\w]+)\/act$/);
+  if (act && req.method === "POST") {
+    const g = games.get(act[1]);
+    if (!g) return send(res, 404, { error: "not_found" });
+    if (!g.pending) return send(res, 409, { error: "no_pending", message: "现在没有需要你做的选择。" });
+    const body = await readBody(req);
+    const wanted = g.pending.payload;
+    const type = String(body.type || "");
+    if (type && wanted.type && type !== wanted.type) {
+      return send(res, 409, { error: "type_mismatch", expect: wanted.type });
+    }
+    const resolve = g.pending.resolve;
+    g.pending = null;
+    broadcast(g, { type: "act_ack", kind: wanted.type });
+    resolve(body);
+    send(res, 200, { ok: true });
+    return;
+  }
+
+  const m = p.match(/^\/api\/game\/([\w]+)(\/stream)?$/);
+  if (m) {
+    const g = games.get(m[1]);
+    if (!g) return send(res, 404, { error: "not_found", message: "这局已经过期或不存在。" });
+
+    if (!m[2]) {
+      send(res, 200, snapshot(g));
+      return;
+    }
+
+    // SSE：先把已发生的事件补发一遍，再接直播
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+    res.write(`retry: 3000\n\n`);
+    res.write(`data: ${JSON.stringify({ type: "hello", id: g.id, mode: g.mode, status: g.status, kind: g.kind, seat: g.seat })}\n\n`);
+    // 补发历史；已处理完的 ask 跳过，避免重连时把旧弹窗又弹一遍
+    for (const ev of g.events) {
+      if (ev.type === "ask" && ev.done) continue;
+      res.write(`data: ${JSON.stringify(ev)}\n\n`);
+    }
+    if (g.status === "done" && g.result) res.write(`data: ${JSON.stringify({ type: "result", ...g.result })}\n\n`);
+    g.listeners.add(res);
+
+    const beat = setInterval(() => {
+      try {
+        res.write(": ping\n\n");
+      } catch {
+        clearInterval(beat);
+      }
+    }, 15000);
+
+    req.on("close", () => {
+      clearInterval(beat);
+      g.listeners.delete(res);
+    });
+    return;
+  }
+
+  if (p.startsWith("/api/")) return send(res, 404, { error: "not_found" });
+  serveStatic(req, res, p);
+});
+
+server.listen(PORT, "0.0.0.0", () => {
+  console.log(`[星月狼人杀 · 云端引擎] listening on 0.0.0.0:${PORT}`);
+  console.log(`  模式：${mode === "model" ? `真模型 ${CONFIG.model}` : "规则替身（没有可用 key）"}`);
+  if (keyReady) console.log(`  Key ：${maskKey(env("DEEPSEEK_API_KEY"))} · 来源：${envInfo.loaded ? path.basename(envInfo.loaded) : "环境变量"}`);
+  console.log(`  限流：全局 ${MAX_PER_HOUR} 局/小时 · 单设备 ${MAX_PER_IP_HOUR} 局/小时 · 同时只跑 1 局`);
+  console.log(`  等待：孩子每步最多 ${Math.round(ASK_TIMEOUT_MS / 1000)} 秒，超时由 AI 兜底`);
+});

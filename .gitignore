@@ -1,0 +1,4 @@
+node_modules/
+.env
+audio_out/
+*.log

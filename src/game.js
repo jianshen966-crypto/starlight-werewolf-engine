@@ -1,0 +1,428 @@
+// 一局游戏的主循环：夜 → 结算 → 昼（发言 + 投票）→ 胜负
+//
+// 有两种跑法，共用同一份逻辑：
+//   观战模式（humanSeat = null）：6 个角色全是 AI，跑到结束。
+//   孩子模式（humanSeat = 1）：轮到那个座位时挂起，等前端把人做的选择送回来；
+//                              超时/断线就由 AI 替他兜底，流程绝不卡住。
+import { PLAYERS, ROLES, ROLE_LABEL } from "./config.js";
+import { Agent } from "./agent.js";
+import { checkWinner, majority, tally, audit, detectClaim } from "./judge.js";
+import { humanCards, resolveHumanSpeech } from "./prompt.js";
+import { stats } from "./llm.js";
+
+/**
+ * 社会机制：处理「自报预言家 + 指认」。
+ * 为什么必须有：实测中真预言家报验后，好人反而把他投掉了 ——
+ * 因为好人没有任何理由相信一个突然冒出来的声音。规则层要给个"默认相信"的台阶：
+ * 一人报验 → 其他人上调被指认者怀疑、下调报验者怀疑；
+ * 两人对跳 → 两边都变可疑，谁都不占便宜。
+ */
+function applyClaim(agents, speaker, claim, state) {
+  const day = state.day;
+  state.claims = state.claims || [];
+  const others = agents.filter((a) => a.player.alive && a.player.id !== speaker.player.id);
+  const prev = state.claims.filter((c) => c.day === day && c.claimant !== speaker.player.id);
+
+  if (prev.length === 0) {
+    state.claims.push({ day, claimant: speaker.player.id, ...claim });
+    for (const o of others) {
+      o.belief[claim.target] = Math.min(100, o.suspicionOf(claim.target) + (claim.verdict === "wolf" ? 32 : -20));
+      o.belief[speaker.player.id] = Math.max(0, o.suspicionOf(speaker.player.id) - 14);
+    }
+    return;
+  }
+
+  // 同一天出现第二个报验的人 → 对跳，双方都上调怀疑，并撤掉之前那次加成
+  state.claims.push({ day, claimant: speaker.player.id, ...claim, conflict: true });
+  const people = new Set([...prev.map((c) => c.claimant), speaker.player.id]);
+  for (const o of others) {
+    for (const pid of people) o.belief[pid] = Math.min(100, o.suspicionOf(pid) + 18);
+    for (const c of prev) o.belief[c.target] = Math.max(0, o.suspicionOf(c.target) - 32);
+  }
+}
+
+function shuffle(arr) {
+  const a = [...arr];
+  for (let i = a.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+function privFor(player, players, role) {
+  if (role === "狼人") {
+    return { teammates: players.filter((p) => p.role === "狼人" && p.id !== player.id).map((p) => ({ id: p.id, name: p.name })) };
+  }
+  if (role === "预言家") return { checks: [] };
+  if (role === "女巫") return { potions: { save: true, poison: true } };
+  return {};
+}
+
+const label = (p) => `${p.id}号 ${p.name}`;
+const roleOf = (p) => ROLE_LABEL[p.role];
+const seatList = (list) => list.map((p) => ({ id: p.id, name: p.name }));
+
+export async function playGame({
+  quiet = false,
+  maxDays = 6,
+  onEvent = null,
+  humanSeat = null,
+  askHuman = null,
+} = {}) {
+  const log = (...a) => {
+    if (!quiet) console.log(...a);
+  };
+  // 观战/H TTP 模式共用同一个主循环：onEvent 把每一步推给订阅者，CLI 不传就完全不产生开销
+  const emit = typeof onEvent === "function" ? onEvent : () => {};
+  const seat = humanSeat == null ? null : Number(humanSeat);
+  const isHuman = (a) => seat != null && a.player.id === seat;
+
+  // 问孩子要一个决定；没人应答（超时/断线）就退回 fallback，绝不阻塞全场
+  const humanChoice = async (payload, fallback = null) => {
+    if (!askHuman) return fallback;
+    try {
+      const r = await askHuman(payload);
+      return r == null ? fallback : r;
+    } catch {
+      return fallback;
+    }
+  };
+
+  // 洗牌发牌
+  const roles = shuffle(ROLES);
+  const players = PLAYERS.map((p, i) => ({ ...p, role: roles[i], alive: true }));
+  const state = {
+    day: 0,
+    players,
+    publicLog: [],
+    lastNightDeaths: [],
+    nightTarget: null,
+    events: [],
+    rounds: [],
+    witchSavedDay: null,
+  };
+
+  const agents = players.map((p) => new Agent(p, p.role, privFor(p, players, p.role)));
+
+  log("牌面：" + players.map((p) => `${label(p)}=${roleOf(p)}`).join("  "));
+  emit({
+    type: "deal",
+    humanSeat: seat,
+    players: players.map((p) => ({
+      id: p.id,
+      name: p.name,
+      // 孩子模式只能让孩子看见自己的身份，别人的身份一律不下发
+      role: seat == null || p.id === seat ? p.role : undefined,
+      roleLabel: seat == null || p.id === seat ? roleOf(p) : undefined,
+      human: seat != null && p.id === seat,
+    })),
+  });
+  log("");
+
+  let winner = null;
+  for (let d = 1; d <= maxDays && !winner; d += 1) {
+    state.day = d;
+    state.nightTarget = null;
+    state.lastNightDeaths = [];
+
+    // ====== 夜晚 ======
+    log(`—— 第 ${d} 夜 ——`);
+    emit({ type: "phase", phase: "night", day: d });
+
+    const aliveWolves = agents.filter((a) => a.isWolf && a.player.alive);
+    if (aliveWolves.length) {
+      // 前两夜不碰小主角：6 人局好人容错为 0，孩子第一晚就被带走的话，
+      // 他只能看屏幕、连一句话都没说过 —— 对他来说这局等于没开始。
+      const guarded = (p) => seat != null && p.id === seat && d <= 2;
+      const pool = players.filter((p) => p.alive && p.role !== "狼人" && !guarded(p));
+      const humanWolf = aliveWolves.find((a) => isHuman(a)) || null;
+      const aiWolves = aliveWolves.filter((a) => a !== humanWolf);
+      const picks = await Promise.all(aiWolves.map((a) => a.nightAction(state, "wolfKill")));
+      let aiTarget = majority(picks.map((r) => r.target), pool);
+      if (pool.length && !pool.some((p) => p.id === aiTarget)) {
+        aiTarget = pool[Math.floor(Math.random() * pool.length)].id;
+      }
+
+      let target = aiTarget;
+      if (humanWolf) {
+        // 队友先选，把他的意见当成"同伴悄悄话"交给孩子，孩子可以采纳也可以改
+        const picked = await humanChoice({
+          type: "wolfKill",
+          day: d,
+          id: humanWolf.player.id,
+          candidates: seatList(pool),
+          mateHint: aiTarget,
+          mateName: aiWolves.length ? aiWolves[0].player.name : null,
+        });
+        const lid = Number(picked && picked.target);
+        if (Number.isFinite(lid) && pool.some((p) => p.id === lid)) target = lid;
+      }
+
+      state.nightTarget = target;
+      picks.forEach((r, i) => {
+        state.events.push({ type: "night", kind: "wolfKill", id: aiWolves[i].player.id, role: "狼人" });
+        log(`  [小狼] ${label(aiWolves[i].player)} → ${target}号${r.fallback ? "（降级）" : ""} ${r.reason || ""}`);
+      });
+      if (humanWolf) log(`  [小狼] ${label(humanWolf.player)} 亲自决定 → ${target}号`);
+      emit({
+        type: "wolf",
+        day: d,
+        target,
+        picks: [
+          ...picks.map((r, i) => ({ id: aiWolves[i].player.id, target: Number(r.target), fallback: !!r.fallback })),
+          ...(humanWolf ? [{ id: humanWolf.player.id, target, human: true }] : []),
+        ],
+      });
+    }
+
+    const seer = agents.find((a) => a.role === "预言家" && a.player.alive);
+    if (seer) {
+      let r = null;
+      if (isHuman(seer)) {
+        const checked = seer.priv.checks.map((c) => c.id);
+        const pool = players.filter((p) => p.alive && p.id !== seer.player.id && !checked.includes(p.id));
+        r = await humanChoice({ type: "seerCheck", day: d, id: seer.player.id, candidates: seatList(pool) });
+      } else {
+        r = await seer.nightAction(state, "seerCheck");
+      }
+      const t = players.find((p) => p.id === Number(r && r.target) && p.alive && p.id !== seer.player.id);
+      if (t) {
+        seer.priv.checks.push({ id: t.id, name: t.name, isWolf: t.role === "狼人" });
+        seer.refreshSystem();
+        log(`  [预言家] ${label(seer.player)} 查验 ${label(t)} → ${t.role === "狼人" ? "调皮小狼" : "善良的好人"}${r.fallback ? "（降级）" : ""}`);
+        emit({ type: "seer", day: d, id: seer.player.id, targetId: t.id, targetName: t.name, isWolf: t.role === "狼人", human: isHuman(seer) });
+      }
+    }
+
+    const witch = agents.find((a) => a.role === "女巫" && a.player.alive);
+    let saved = false;
+    let poisoned = null;
+    if (witch) {
+      let r = null;
+      if (isHuman(witch)) {
+        r = await humanChoice({
+          type: "witch",
+          day: d,
+          id: witch.player.id,
+          victim: state.nightTarget,
+          victimName: (players.find((p) => p.id === state.nightTarget) || {}).name || "",
+          potions: { ...witch.priv.potions },
+        });
+      } else {
+        r = await witch.nightAction(state, "witch");
+      }
+      const act = String((r && r.action) || "none");
+      if (act === "save" && witch.priv.potions.save && state.nightTarget) {
+        witch.priv.potions.save = false;
+        saved = true;
+        state.witchSavedDay = d;
+        witch.refreshSystem();
+        log(`  [女巫] ${label(witch.player)} 使用解药救 ${state.nightTarget} 号`);
+        emit({ type: "witch", day: d, id: witch.player.id, action: "save", targetId: state.nightTarget, human: isHuman(witch) });
+      } else if (act === "poison" && witch.priv.potions.poison) {
+        const t = players.find((p) => p.id === Number(r.target) && p.alive);
+        if (t) {
+          witch.priv.potions.poison = false;
+          poisoned = t.id;
+          witch.refreshSystem();
+          log(`  [女巫] ${label(witch.player)} 使用瞌睡药水 → ${label(t)}`);
+          emit({ type: "witch", day: d, id: witch.player.id, action: "poison", targetId: t.id, human: isHuman(witch) });
+        }
+      } else {
+        log(`  [女巫] ${label(witch.player)} 今晚不用药`);
+        emit({ type: "witch", day: d, id: witch.player.id, action: "none", human: isHuman(witch) });
+      }
+    }
+
+    // 结算
+    const deaths = [];
+    if (state.nightTarget && !saved) {
+      const t = players.find((p) => p.id === state.nightTarget);
+      if (t && t.alive) {
+        t.alive = false;
+        deaths.push(t);
+      }
+    }
+    if (poisoned) {
+      const t = players.find((p) => p.id === poisoned);
+      if (t && t.alive) {
+        t.alive = false;
+        deaths.push(t);
+      }
+    }
+    state.lastNightDeaths = deaths;
+    log(deaths.length ? `  天亮：${deaths.map(label).join("、")} 去休息了` : "  天亮：平安夜");
+    emit({
+      type: "dawn",
+      day: d,
+      humanOut: deaths.some((p) => p.id === seat),
+      deaths: deaths.map((p) => ({ id: p.id, name: p.name, role: p.role, roleLabel: roleOf(p) })),
+    });
+
+    let w = checkWinner(players);
+    if (w.over) {
+      winner = w;
+      break;
+    }
+
+    // ====== 白天发言 ======
+    log(`—— 第 ${d} 天 ——`);
+    emit({ type: "phase", phase: "day", day: d });
+    for (const a of agents) {
+      if (!a.player.alive) continue;
+      const t0 = Date.now();
+      let r;
+      if (isHuman(a)) {
+        const cards = humanCards(a, state);
+        const choice = await humanChoice({ type: "speak", day: d, id: a.player.id, cards });
+        const card = cards.find((c) => c.id === (choice && choice.cardId)) || null;
+        const target =
+          card && card.needsSeat && choice && choice.target
+            ? players.find((p) => p.id === Number(choice.target) && p.alive) || null
+            : null;
+        const said = resolveHumanSpeech(card, target);
+        r = { ...said, reason: "（孩子自己选的）", fallback: null, human: true };
+      } else {
+        r = await a.speak(state);
+      }
+      const ms = Date.now() - t0;
+      state.rounds.push({ id: a.player.id, ms });
+
+      state.publicLog.push({ id: a.player.id, name: a.player.name, speech: r.speech });
+      state.events.push({
+        type: "speak",
+        id: a.player.id,
+        name: a.player.name,
+        role: a.role,
+        alive: true,
+        speech: r.speech,
+        // 说话那一刻已经出局的人（审计用：活人提到死人 = 状态错乱）
+        deadAt: state.players.filter((p) => !p.alive).map((p) => ({ id: p.id, name: p.name })),
+      });
+      a.applyBelief(r.suspect, r.clear);
+
+      // 公开指认会产生社会压力：被指认者被其他人加一点怀疑
+      for (const other of agents) {
+        if (other === a || !other.player.alive) continue;
+        for (const sid of r.suspect) {
+          const k = Number(sid);
+          if (Number.isFinite(k) && k !== other.player.id) {
+            other.belief[k] = Math.min(100, other.suspicionOf(k) + 4);
+          }
+        }
+      }
+
+      log(`  ${label(a.player)}（${roleOf(a.player)}）：「${r.speech}」${r.fallback ? "  ← 降级" : ""} ${ms}ms`);
+      emit({
+        type: "speech",
+        day: d,
+        id: a.player.id,
+        name: a.player.name,
+        role: seat == null ? a.role : undefined,
+        roleLabel: seat == null || a.player.id === seat ? roleOf(a.player) : undefined,
+        human: isHuman(a),
+        speech: r.speech,
+        suspect: r.suspect,
+        ms,
+        fallback: !!r.fallback,
+      });
+
+      // ====== 社会机制：有人自报预言家/报查验，其他人要不要信 ======
+      const claim = detectClaim(r.speech);
+      if (claim) applyClaim(agents, a, claim, state);
+    }
+
+    // ====== 投票（同时投，可并行） ======
+    const alive = agents.filter((a) => a.player.alive);
+    const votes = await Promise.all(
+      alive.map(async (a) => {
+        if (isHuman(a)) {
+          const legal = state.players.filter((p) => p.alive && p.id !== a.player.id);
+          const picked = await humanChoice({ type: "vote", day: d, id: a.player.id, candidates: seatList(legal) });
+          const lid = Number(picked && picked.vote);
+          const target = legal.some((p) => p.id === lid) ? lid : a.voteTarget(state);
+          return { voter: a.player.id, role: a.role, mateIds: a.mateIds, target, reason: "（孩子自己选的）", human: true };
+        }
+        const r = await a.vote(state);
+        return { voter: a.player.id, role: a.role, mateIds: a.mateIds, target: r.vote, reason: r.reason };
+      })
+    );
+    votes.forEach((v) => state.events.push({ type: "vote", ...v }));
+
+    let result = tally(votes);
+    let outId = result.top;
+    let tieNote = "";
+
+    if (outId == null && result.tie.length > 1) {
+      // 平票时优先尊重孩子那一票：他不该因为"大人随机"而白选一次
+      const humanBallot = votes.find((v) => v.human);
+      if (humanBallot && result.tie.includes(humanBallot.target)) {
+        outId = humanBallot.target;
+        tieNote = `（${result.tie.join("、")} 号平票，这次听小主角的）`;
+      } else {
+        tieNote = `（${result.tie.join("、")} 号平票，重投一次）`;
+        const revotes = await Promise.all(
+          alive
+            .filter((a) => !result.tie.includes(a.player.id))
+            .map(async (a) => {
+              const r = await a.vote(state);
+              let v = r.vote;
+              if (!result.tie.includes(v)) v = result.tie[0];
+              return { voter: a.player.id, target: v };
+            })
+        );
+        const r2 = tally(revotes);
+        outId = r2.top;
+        if (outId == null) tieNote += " 仍然平票，今天没人出局";
+      }
+    }
+
+    log(
+      "  投票：" +
+        votes.map((v) => `${v.voter}→${v.target}`).join("  ") +
+        (tieNote ? `  ${tieNote}` : "")
+    );
+
+    emit({
+      type: "vote",
+      day: d,
+      votes: votes.map((v) => ({ voter: v.voter, target: v.target, human: !!v.human })),
+      tie: result.tie,
+      out: outId,
+      note: tieNote,
+    });
+
+    if (outId != null) {
+      const out = players.find((p) => p.id === outId);
+      if (out && out.alive) {
+        out.alive = false;
+        log(`  出局：${label(out)}（${roleOf(out)}）`);
+        emit({ type: "out", day: d, id: out.id, name: out.name, role: out.role, roleLabel: roleOf(out), human: out.id === seat });
+      }
+    } else {
+      log("  今天没有人出局");
+    }
+
+    w = checkWinner(players);
+    if (w.over) {
+      winner = w;
+      break;
+    }
+  }
+
+  if (!winner) winner = { winner: "draw", text: "超过最大天数，无结果" };
+
+  const auditResult = audit(state);
+  emit({ type: "end", winner: winner.winner, text: winner.text, humanSeat: seat });
+  return {
+    winner: winner.winner,
+    winnerText: winner.text,
+    players,
+    audit: auditResult,
+    rounds: state.rounds,
+    state,
+  };
+}
+
+export { stats };

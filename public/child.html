@@ -1,0 +1,652 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#0b1024">
+<title>星月森林狼人杀 · 你就是主角</title>
+<style>
+  :root{
+    --gold:#ffd678;
+    --mint:#7ee0a0;
+    --ink:#0b1024;
+    --panel:rgba(14,20,42,.86);
+    --line:rgba(255,255,255,.16);
+    --seat:clamp(42px,6.4vmin,68px);
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;overflow:hidden;background:#070a14;color:#f4f1e8;
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+    user-select:none;-webkit-user-select:none}
+  #stage{position:fixed;inset:0;background:#070a14 url(bg.jpg) center/cover no-repeat;transition:filter .9s ease}
+  #veil{position:fixed;inset:0;pointer-events:none;opacity:0;transition:opacity .9s ease;
+    background:radial-gradient(circle at 50% 28%,rgba(40,62,140,.20),rgba(3,6,18,.78) 78%)}
+  body.night #stage{filter:brightness(.62) saturate(.82) hue-rotate(-6deg)}
+  body.night #veil{opacity:1}
+
+  /* ---------- 座位 ---------- */
+  #seats{position:fixed;inset:0}
+  .seat{position:absolute;transform:translate(-50%,-50%);display:flex;flex-direction:column;align-items:center;
+    transition:transform .25s ease,opacity .4s ease}
+  .ring{width:var(--seat);height:var(--seat);border-radius:50%;border:2px solid rgba(255,255,255,.24);
+    background:transparent;transition:box-shadow .3s,border-color .3s,transform .3s,background .3s}
+  .tag{margin-top:6px;padding:2px 9px;border-radius:999px;font-size:clamp(10px,1.5vmin,13px);white-space:nowrap;
+    background:rgba(8,12,28,.62);border:1px solid rgba(255,255,255,.12)}
+  .tag .num{color:var(--gold);font-weight:700;margin-right:3px}
+  .seat.human .ring{border-color:var(--gold);box-shadow:0 0 14px rgba(255,214,120,.45)}
+  .seat.human .tag{border-color:rgba(255,214,120,.55);background:rgba(60,44,10,.6)}
+  .seat.dead{opacity:.42;filter:grayscale(1)}
+  .seat.dead .tag::after{content:" · 休息中";color:#bbb}
+  .seat.talk .ring{border-color:var(--gold);background:rgba(255,214,120,.10);
+    box-shadow:0 0 0 5px rgba(255,214,120,.22),0 0 26px rgba(255,214,120,.6);transform:scale(1.1)}
+  .seat.pick .ring{border-color:var(--mint);cursor:pointer;background:rgba(126,224,160,.10);
+    box-shadow:0 0 0 4px rgba(126,224,160,.18)}
+  .seat.pick .ring::after{content:"";position:absolute;inset:-8px;border-radius:50%;border:1px dashed rgba(126,224,160,.5);
+    animation:spin 8s linear infinite}
+  .seat.chosen .ring{border-color:var(--mint);transform:scale(1.16);
+    box-shadow:0 0 0 6px rgba(126,224,160,.3),0 0 30px rgba(126,224,160,.7)}
+  @keyframes spin{to{transform:rotate(360deg)}}
+
+  .bubble{position:absolute;bottom:calc(100% + 4px);left:50%;transform:translateX(-50%) scale(.85);
+    min-width:74px;max-width:210px;padding:8px 11px;border-radius:12px;background:#fdfaf2;color:#20222c;
+    font-size:clamp(12px,1.75vmin,15px);line-height:1.35;opacity:0;transition:opacity .22s,transform .22s;
+    box-shadow:0 6px 18px rgba(0,0,0,.35);pointer-events:none}
+  .bubble::after{content:"";position:absolute;top:100%;left:50%;transform:translateX(-50%);
+    border:6px solid transparent;border-top-color:#fdfaf2}
+  .bubble.show{opacity:1;transform:translateX(-50%) scale(1)}
+
+  /* ---------- 顶部 ---------- */
+  #hud{position:fixed;top:0;left:0;right:0;display:flex;gap:8px;align-items:center;padding:10px 14px;
+    padding-top:calc(10px + env(safe-area-inset-top));z-index:30;pointer-events:none}
+  .pill{padding:6px 12px;border-radius:999px;font-size:clamp(11px,1.6vmin,14px);
+    background:rgba(10,14,30,.66);border:1px solid var(--line);backdrop-filter:blur(8px)}
+  #role-pill{border-color:rgba(183,148,244,.6);color:#d9c8ff}
+  #hud .spacer{flex:1}
+  #mute-btn{pointer-events:auto;cursor:pointer;color:#fff}
+
+  /* ---------- 旁白 ---------- */
+  #narration{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(14px + env(safe-area-inset-bottom));
+    width:min(760px,92vw);text-align:center;font-size:clamp(13px,1.9vmin,17px);line-height:1.5;
+    color:#e9e4d6;text-shadow:0 2px 10px rgba(0,0,0,.85);z-index:10;transition:bottom .35s;pointer-events:none}
+  body.dock-open #narration{bottom:calc(var(--dock-h,300px) + 10px)}
+
+  /* ---------- 动作坞 ---------- */
+  #dock{position:fixed;left:50%;bottom:0;transform:translateX(-50%) translateY(115%);
+    width:min(720px,96vw);max-height:76vh;overflow-y:auto;-webkit-overflow-scrolling:touch;
+    background:var(--panel);backdrop-filter:blur(16px);border:1px solid var(--line);border-bottom:none;
+    border-radius:22px 22px 0 0;padding:16px 16px calc(18px + env(safe-area-inset-bottom));
+    z-index:40;transition:transform .32s cubic-bezier(.22,.9,.3,1)}
+  #dock.show{transform:translateX(-50%) translateY(0)}
+  #dock-title{font-size:clamp(14px,2vmin,17px);font-weight:600;margin-bottom:4px;color:var(--gold)}
+  #dock-sub{font-size:clamp(11px,1.6vmin,13px);color:#b9bdcc;margin-bottom:12px;line-height:1.4}
+  #timer{display:none}
+  #timer i{display:block;height:100%;width:100%;background:linear-gradient(90deg,var(--gold),#ff9f5a)}
+
+  .opt{display:flex;align-items:center;gap:10px;width:100%;text-align:left;margin:9px 0;padding:15px 16px;
+    border-radius:15px;border:1px solid var(--line);background:rgba(255,255,255,.07);color:#fff;
+    font-size:clamp(14px,1.95vmin,17px);line-height:1.35;cursor:pointer;transition:background .18s,transform .12s}
+  .opt:active{transform:scale(.985);background:rgba(255,255,255,.13)}
+  .opt .ico{flex:none;font-size:1.1em;opacity:.9}
+  .opt.wide{justify-content:center}
+  .opt.primary{background:linear-gradient(180deg,rgba(255,214,120,.22),rgba(255,214,120,.1));border-color:rgba(255,214,120,.55)}
+  .opt.danger{background:rgba(255,120,120,.14);border-color:rgba(255,140,140,.4)}
+  .opt:disabled{opacity:.38;cursor:not-allowed}
+
+  /* ---------- 遮罩屏 ---------- */
+  .screen{position:fixed;inset:0;z-index:60;display:flex;align-items:center;justify-content:center;
+    background:rgba(4,7,16,.82);backdrop-filter:blur(10px);padding:20px;text-align:center}
+  .screen[hidden]{display:none}
+  .sheet{max-width:460px;width:100%}
+  .sheet h1{font-size:clamp(26px,5vmin,38px);margin:0 0 6px;letter-spacing:.06em}
+  .sheet h1 span{color:var(--gold)}
+  .sheet p{color:#c3c7d4;font-size:clamp(13px,1.9vmin,16px);line-height:1.65;margin:0 0 22px}
+  .big-btn{width:100%;padding:18px;border-radius:16px;border:none;cursor:pointer;
+    font-size:clamp(17px,2.4vmin,21px);font-weight:700;color:#2a1f00;
+    background:linear-gradient(180deg,#ffe19a,#ffc247);box-shadow:0 10px 30px rgba(255,194,71,.28)}
+  .big-btn:active{transform:scale(.985)}
+  .big-btn.ghost{background:transparent;color:#dfe2ea;border:1px solid var(--line);box-shadow:none;
+    font-weight:500;margin-top:10px;font-size:clamp(14px,1.9vmin,16px)}
+  .status{margin-top:14px;font-size:13px;color:#9aa0b4;min-height:18px}
+  .roster{margin:18px 0 0;display:grid;gap:7px;font-size:clamp(12px,1.7vmin,14px)}
+  .roster div{display:flex;justify-content:space-between;padding:7px 12px;border-radius:10px;
+    background:rgba(255,255,255,.06)}
+  .roster b{font-weight:600}
+  .roster .wolf b{color:#ff9d9d}
+  .roster .good b{color:#9ee6b5}
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<div id="veil"></div>
+<div id="seats"></div>
+
+<header id="hud">
+  <div class="pill" id="phase-pill">准备开始</div>
+  <div class="pill" id="role-pill" hidden>你的身份：</div>
+  <div class="spacer"></div>
+  <button class="pill" id="mute-btn">🔊 声音开</button>
+</header>
+
+<div id="narration">准备好了吗？点下面的按钮，坐上 1 号座位吧。</div>
+
+<div id="dock">
+  <div id="dock-title"></div>
+  <div id="dock-sub"></div>
+  <div id="timer"><i></i></div>
+  <div id="dock-body"></div>
+</div>
+
+<div class="screen" id="start-screen">
+  <div class="sheet">
+    <h1>星月森林<span>狼人杀</span></h1>
+    <p>你是 1 号「星月兔」，森林里的小伙伴都由 AI 扮演。<br>他们各自有想法，会听你说话，也会怀疑你。</p>
+    <button class="big-btn" id="start-btn">开始冒险</button>
+    <div class="status" id="start-status"></div>
+  </div>
+</div>
+
+<div class="screen" id="end-screen" hidden>
+  <div class="sheet">
+    <h1 id="end-title">这一局结束啦</h1>
+    <p id="end-desc"></p>
+    <div class="roster" id="end-roster"></div>
+    <button class="big-btn" id="again-btn" style="margin-top:22px">再来一局</button>
+  </div>
+</div>
+
+<script>
+/* ==================== 基础状态 ==================== */
+const SEATS = [
+  { id: 1, name: "星月兔", x: 34, y: 40 },
+  { id: 2, name: "仓鼠骑士", x: 30, y: 68 },
+  { id: 3, name: "斗笠鼠侠", x: 15, y: 50 },
+  { id: 4, name: "卫衣河马", x: 53, y: 36 },
+  { id: 5, name: "耳机毛球", x: 70, y: 38 },
+  { id: 6, name: "武士柴犬", x: 83, y: 54 },
+];
+const ROLE_INTRO = {
+  预言家: "你是预言家！今晚你可以选一位小伙伴，看看他到底是好人还是小狼。",
+  女巫: "你是女巫！你有一瓶解药，还有一瓶瞌睡药水，要省着用哦。",
+  狼人: "你是调皮小狼！今晚你和同伴一起，选一位小伙伴去恶作剧。",
+  平民: "你是平民，没有特殊能力，但你的耳朵和眼睛就是最好的武器。",
+};
+
+const $ = (id) => document.getElementById(id);
+const stage = $("stage"), seatsEl = $("seats"), dock = $("dock");
+const dockTitle = $("dock-title"), dockSub = $("dock-sub"), dockBody = $("dock-body");
+const narration = $("narration"), phasePill = $("phase-pill"), rolePill = $("role-pill");
+
+let GID = null;
+let MY_SEAT = 1;
+let MY_ROLE = null;
+let aliveSet = new Set();
+let muted = false;
+let es = null;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/* ==================== 声音 ==================== */
+// iOS 只允许在用户手势里"解锁"音频；解锁后复用同一个元素，后续 play 才不会被拦
+const player = new Audio();
+const SILENT = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=";
+
+function unlockAudio() {
+  try {
+    player.src = SILENT;
+    player.play().catch(() => {});
+  } catch (e) {}
+}
+
+function playUrl(url) {
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const fin = () => { if (!done) { done = true; resolve(); } };
+    player.onended = fin;
+    player.onerror = () => reject(new Error("audio error"));
+    player.src = url;
+    player.play().catch(reject);
+    setTimeout(fin, 8000);
+  });
+}
+
+function localSpeak(text) {
+  return new Promise((resolve) => {
+    if (!("speechSynthesis" in window)) return setTimeout(resolve, 1400);
+    try {
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = "zh-CN";
+      u.onend = resolve;
+      u.onerror = resolve;
+      window.speechSynthesis.speak(u);
+      setTimeout(resolve, 20000);
+    } catch (e) {
+      setTimeout(resolve, 1400);
+    }
+  });
+}
+
+/** 服务端音色优先；万一 TTS 挂了，退回浏览器本地语音，绝不让孩子面对"没人说话" */
+async function playSpeech(text, voice, seatId) {
+  if (!text) return;
+  if (muted) { await sleep(700); return; }
+  if (seatId) markTalking(seatId, text);
+  try {
+    const url = `/api/tts?gid=${GID}&voice=${voice || "narrator"}&text=${encodeURIComponent(text)}`;
+    await playUrl(url);
+  } catch (e) {
+    await localSpeak(text);
+  }
+  if (seatId) markTalking(null);
+}
+
+/* ==================== 播放队列：一句接一句，绝不叠音 ==================== */
+const queue = [];
+let pumping = false;
+
+function enqueue(item) {
+  queue.push(item);
+  pump();
+}
+
+async function pump() {
+  if (pumping) return;
+  pumping = true;
+  while (queue.length) {
+    const it = queue.shift();
+    if (it.kind === "say") {
+      narration.textContent = it.text;
+      await playSpeech(it.text, it.voice, it.seat);
+    }
+    else if (it.kind === "ask") {
+      if (it.payload.say) await playSpeech(it.payload.say, it.payload.voice, null);
+      await showAsk(it.payload);
+    } else if (it.kind === "fn") {
+      await it.fn();
+    }
+  }
+  pumping = false;
+}
+
+/* ==================== 座位渲染 ==================== */
+function renderSeats() {
+  seatsEl.innerHTML = "";
+  SEATS.forEach((s) => {
+    const el = document.createElement("div");
+    el.className = "seat";
+    el.id = `seat-${s.id}`;
+    el.style.left = `${s.x}%`;
+    el.style.top = `${s.y}%`;
+    el.innerHTML = `
+      <div class="bubble" id="bubble-${s.id}"></div>
+      <div class="ring"></div>
+      <div class="tag"><span class="num">${s.id}</span>${s.name}${s.id === MY_SEAT ? ' <b style="color:#ffd678">你</b>' : ""}</div>`;
+    seatsEl.appendChild(el);
+  });
+  updateMarks();
+}
+
+function updateMarks() {
+  SEATS.forEach((s) => {
+    const el = $(`seat-${s.id}`);
+    if (!el) return;
+    el.classList.toggle("dead", !aliveSet.has(s.id));
+    el.classList.toggle("human", s.id === MY_SEAT);
+  });
+}
+
+function markTalking(seatId, text) {
+  document.querySelectorAll(".seat.talk").forEach((el) => el.classList.remove("talk"));
+  if (!seatId) {
+    document.querySelectorAll(".bubble.show").forEach((b) => b.classList.remove("show"));
+    return;
+  }
+  const el = $(`seat-${seatId}`);
+  const b = $(`bubble-${seatId}`);
+  if (el) el.classList.add("talk");
+  if (b && text) {
+    b.textContent = text;
+    b.classList.add("show");
+  }
+}
+
+function clearPicks() {
+  document.querySelectorAll(".seat.pick,.seat.chosen").forEach((el) => el.classList.remove("pick", "chosen"));
+}
+
+/* ==================== 动作坞 ==================== */
+function openDock(title, sub) {
+  dockTitle.textContent = title || "";
+  dockSub.textContent = sub || "";
+  dockBody.innerHTML = "";
+  dock.classList.add("show");
+  document.body.classList.add("dock-open");
+  requestAnimationFrame(() => {
+    document.body.style.setProperty("--dock-h", `${dock.offsetHeight}px`);
+  });
+}
+
+function closeDock() {
+  dock.classList.remove("show");
+  document.body.classList.remove("dock-open");
+  clearPicks();
+}
+
+function addOpt({ text, icon, cls, onClick, disabled }) {
+  const btn = document.createElement("button");
+  btn.className = `opt ${cls || ""}`;
+  btn.innerHTML = `${icon ? `<span class="ico">${icon}</span>` : ""}<span>${text}</span>`;
+  if (disabled) btn.disabled = true;
+  btn.onclick = onClick;
+  dockBody.appendChild(btn);
+  return btn;
+}
+
+let timerRaf = null;
+function startTimer(deadline) {
+  const bar = $("timer").firstElementChild;
+  const total = Math.max(1, deadline - Date.now());
+  const tick = () => {
+    const left = deadline - Date.now();
+    const pct = Math.max(0, Math.min(1, left / total));
+    bar.style.width = `${pct * 100}%`;
+    bar.style.opacity = pct < 0.2 ? 0.55 : 1;
+    if (left > 0 && dock.classList.contains("show")) timerRaf = requestAnimationFrame(tick);
+  };
+  cancelAnimationFrame(timerRaf);
+  tick();
+}
+
+/* ==================== 提交动作 ==================== */
+async function submit(body) {
+  closeDock();
+  try {
+    await fetch(`/api/game/${GID}/act`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  } catch (e) {}
+}
+
+/* ==================== 四种"轮到你" ==================== */
+function showAsk(p) {
+  return new Promise((resolve) => {
+    const done = (body) => { submit(body).then(resolve); };
+    const kind = p.kind || p.type; // 外层 type 固定是 "ask"，具体动作在 kind
+
+    if (kind === "wolfKill" || kind === "seerCheck") {
+      const isWolf = kind === "wolfKill";
+      openDock(
+        isWolf ? "今晚让谁去休息？" : "你想查验谁？",
+        isWolf && p.mateHint
+          ? `${p.mateName || "同伴"} 想选 ${p.mateHint} 号，你也可以换一个 —— 点一下小伙伴吧。`
+          : "点一下你想选的小伙伴，选好后会出现确认按钮。"
+      );
+      seatPicker((p.candidates || []).map((c) => c.id), (id) => `就 ${id} 号了`, (id) => ({ type: kind, target: id }), done);
+      return;
+    }
+
+    if (kind === "witch") {
+      openDock(
+        "要不要用神奇药水？",
+        p.victim ? `被小狼恶作剧的是 ${p.victim} 号 ${p.victimName}。` : "今晚没有人被恶作剧。"
+      );
+      if (p.potions && p.potions.save && p.victim) {
+        addOpt({
+          text: `用解药救 ${p.victim} 号 ${p.victimName}`, icon: "💚", cls: "primary",
+          onClick: () => done({ type: "witch", action: "save", target: p.victim }),
+        });
+      }
+      if (p.potions && p.potions.poison) {
+        addOpt({
+          text: "用瞌睡药水，让另一个人睡着", icon: "😴",
+          onClick: () => {
+            dockBody.innerHTML = "";
+            dockTitle.textContent = "让谁睡着？";
+            dockSub.textContent = "点一下你想选的小伙伴。";
+            const ids = (p.candidates || []).map((c) => c.id).filter((id) => id !== p.victim);
+            seatPicker(ids, (id) => `就让 ${id} 号睡着`, (id) => ({ type: "witch", action: "poison", target: id }), done);
+          },
+        });
+      }
+      addOpt({ text: "今晚不用药水", icon: "🌙", onClick: () => done({ type: "witch", action: "none" }) });
+      return;
+    }
+
+    if (kind === "speak") {
+      openDock("轮到你说啦", "点一句你想说的话。选「我怀疑」之后再点你怀疑的小伙伴。");
+      (p.cards || []).forEach((card, i) => {
+        addOpt({
+          text: card.label,
+          icon: ["💬", "🔍", "🌙", "🛡️"][i % 4],
+          onClick: () => {
+            if (!card.needsSeat) return done({ type: "speak", cardId: card.id });
+            dockBody.innerHTML = "";
+            dockTitle.textContent = "你怀疑谁？";
+            dockSub.textContent = "点一下你觉得可疑的小伙伴。";
+            seatPicker(
+              (card.seats || []).map((s) => s.id),
+              (id) => `就说 ${id} 号`,
+              (id) => ({ type: "speak", cardId: card.id, target: id }),
+              done
+            );
+          },
+        });
+      });
+      return;
+    }
+
+    if (kind === "vote") {
+      openDock("投出你的一票", "点一下你最怀疑的小伙伴，票最多的人要去休息。");
+      seatPicker((p.candidates || []).map((c) => c.id), (id) => `就投 ${id} 号`, (id) => ({ type: "vote", vote: id }), done);
+      return;
+    }
+
+    openDock("等你一下", "");
+    addOpt({ text: "跳过这一步", icon: "⏭️", onClick: () => done({ type: kind, skip: true }) });
+  });
+}
+
+/**
+ * 选座位：点中之后再冒出确认按钮。
+ * 一开始就摆个灰按钮的话，孩子会一直去戳那个灰的，不知道要先去点座位。
+ */
+function seatPicker(ids, label, toBody, done) {
+  clearPicks();
+  const slot = document.createElement("div");
+  dockBody.prepend(slot);
+  ids.forEach((id) => {
+    const el = $(`seat-${id}`);
+    if (!el) return;
+    el.classList.add("pick");
+    el.onclick = () => {
+      clearPicks();
+      SEATS.forEach((s) => {
+        const e = $(`seat-${s.id}`);
+        if (e) e.onclick = null;
+      });
+      el.classList.add("chosen");
+      const btn = document.createElement("button");
+      btn.className = "opt primary";
+      btn.innerHTML = `<span class="ico">✋</span><span>${label(id)}</span>`;
+      btn.onclick = () => done(toBody(id));
+      slot.innerHTML = "";
+      slot.appendChild(btn);
+      dockSub.textContent = "选好了就点下面这个按钮。";
+    };
+  });
+}
+
+
+/* ==================== 事件处理 ==================== */
+function handle(ev) {
+  switch (ev.type) {
+    case "hello":
+      if (ev.kind === "human") phasePill.textContent = "准备开始";
+      break;
+
+    case "deal": {
+      MY_SEAT = ev.humanSeat || 1;
+      const me = (ev.players || []).find((p) => p.id === MY_SEAT);
+      MY_ROLE = me && me.role;
+      aliveSet = new Set((ev.players || []).filter((p) => p.alive !== false).map((p) => p.id));
+      renderSeats();
+      if (MY_ROLE) {
+        rolePill.hidden = false;
+        rolePill.textContent = `你的身份：${MY_ROLE}`;
+      }
+      // deal 的"你是预言家"这句由下面的 intro 播放（服务端也会给 say）
+      enqueue({ kind: "say", text: ev.say || ROLE_INTRO[MY_ROLE] || "", voice: "narrator" });
+      break;
+    }
+
+    case "phase":
+      document.body.classList.toggle("night", ev.phase === "night");
+      phasePill.textContent = `第 ${ev.day} ${ev.phase === "night" ? "夜" : "天"}`;
+      if (ev.say) enqueue({ kind: "say", text: ev.say, voice: ev.voice });
+      break;
+
+    case "dawn":
+      (ev.deaths || []).forEach((d) => aliveSet.delete(d.id));
+      updateMarks();
+      if (ev.say) enqueue({ kind: "say", text: ev.say, voice: ev.voice });
+      break;
+
+    case "seer":
+    case "witch":
+      if (ev.say) enqueue({ kind: "say", text: ev.say, voice: ev.voice });
+      break;
+
+    case "speech":
+      enqueue({ kind: "say", text: ev.say || ev.speech, voice: ev.voice || `p${ev.id}`, seat: ev.id });
+      break;
+
+    case "out":
+      aliveSet.delete(ev.id);
+      updateMarks();
+      if (ev.say) enqueue({ kind: "say", text: ev.say, voice: ev.voice });
+      if (ev.human) enqueue({ kind: "say", text: "你去休息啦，别担心，还能看看大家接下来怎么说。", voice: "narrator" });
+      break;
+
+    case "vote": {
+      const map = (ev.votes || []).filter((v) => v.target).map((v) => `${v.voter}→${v.target}`);
+      if (map.length) console.info("[投票]", map.join(" "), ev.note || "");
+      break;
+    }
+
+    case "ask":
+      enqueue({ kind: "ask", payload: ev });
+      break;
+
+    case "ask_timeout":
+      enqueue({ kind: "say", text: "我先帮你做了一个选择，下次要快一点哦。", voice: "narrator" });
+      closeDock();
+      break;
+
+    case "act_ack":
+      closeDock();
+      break;
+
+    case "result":
+      finish(ev);
+      break;
+
+    case "error":
+      phasePill.textContent = "出错了";
+      enqueue({ kind: "say", text: "森林里起了一阵雾，我们再来一次吧。", voice: "narrator" });
+      break;
+  }
+}
+
+function finish(res) {
+  const goodWin = res.winner === "good";
+  $("end-title").innerHTML = goodWin ? '好人阵营<span>赢啦</span>' : '小狼<span>赢啦</span>';
+  $("end-desc").textContent = goodWin
+    ? "所有调皮小狼都被找出来了，森林又恢复了平静。"
+    : "没关系，再来一局，下次一定能抓到它们。";
+
+  const box = $("end-roster");
+  box.innerHTML = "";
+  (res.players || []).forEach((p) => {
+    const isWolf = p.role === "狼人";
+    const row = document.createElement("div");
+    row.className = isWolf ? "wolf" : "good";
+    row.innerHTML = `<span>${p.id} 号 ${p.name}${p.id === MY_SEAT ? "（你）" : ""}</span>
+      <b>${p.role ? (isWolf ? "调皮小狼" : p.role) : "?"}${p.alive ? "" : " · 休息中"}</b>`;
+    box.appendChild(row);
+  });
+  $("end-screen").hidden = false;
+  if (res.say) enqueue({ kind: "say", text: res.say, voice: res.voice });
+}
+
+/* ==================== 开局 / 重开 ==================== */
+async function start() {
+  unlockAudio();
+  const btn = $("start-btn");
+  btn.disabled = true;
+  $("start-status").textContent = "正在唤醒森林里的伙伴…";
+  try {
+    const r = await fetch("/api/play", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ seat: 1 }),
+    });
+    const data = await r.json();
+    if (!r.ok) {
+      $("start-status").textContent = data.message || "暂时开不了新局，稍后再试。";
+      btn.disabled = false;
+      return;
+    }
+    GID = data.id;
+    $("start-screen").hidden = true;
+    $("end-screen").hidden = true;
+    document.body.classList.remove("night");
+    phasePill.textContent = "准备开始";
+    rolePill.hidden = true;
+    aliveSet = new Set(SEATS.map((s) => s.id));
+    renderSeats();
+    connect();
+  } catch (e) {
+    $("start-status").textContent = "网络好像断了，检查一下再试。";
+    btn.disabled = false;
+  }
+}
+
+function connect() {
+  if (es) es.close();
+  es = new EventSource(`/api/game/${GID}/stream`);
+  es.onmessage = (e) => {
+    try {
+      handle(JSON.parse(e.data));
+    } catch (err) {}
+  };
+  es.onerror = () => {
+    // EventSource 会自己重连；这里只提示
+    phasePill.textContent = "重连中…";
+  };
+}
+
+$("start-btn").onclick = start;
+$("again-btn").onclick = () => {
+  $("end-screen").hidden = true;
+  if (es) es.close();
+  queue.length = 0;
+  start();
+};
+$("mute-btn").onclick = (e) => {
+  muted = !muted;
+  e.currentTarget.textContent = muted ? "🔇 声音关" : "🔊 声音开";
+  if (muted) {
+    try { player.pause(); } catch (err) {}
+    if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+  }
+};
+
+/* 首屏就把座位摆出来，孩子能先看到森林 */
+renderSeats();
+aliveSet = new Set(SEATS.map((s) => s.id));
+updateMarks();
+</script>
+</body>
+</html>
