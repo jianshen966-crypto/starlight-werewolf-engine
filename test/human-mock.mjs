@@ -52,6 +52,8 @@ const firstSpeakers = {};
 let ghostGames = 0;
 let ghostAsks = 0;
 let auditErrors = [];
+const humanRoles = {};   // 主角每局拿到的身份
+let plainDealt = 0;      // 主角拿到平民的次数 —— 必须永远是 0
 
 for (let i = 0; i < N; i += 1) {
   let day1First = null;
@@ -78,6 +80,15 @@ for (let i = 0; i < N; i += 1) {
       return null;
     },
     onEvent: (ev) => {
+      if (ev.type === "deal") {
+        const me = (ev.players || []).find((p) => p.id === ev.humanSeat);
+        const r = me && me.role;
+        humanRoles[r] = (humanRoles[r] || 0) + 1;
+        if (r === "平民") plainDealt += 1;
+        // 别人的身份一律不许下发（孩子模式只看得到自己那张牌）
+        const leaked = (ev.players || []).filter((p) => p.id !== ev.humanSeat && p.role);
+        if (leaked.length) auditErrors.push(`发牌泄漏身份：${leaked.map((p) => p.id).join(",")}`);
+      }
       // 首位发言靠 order 事件判断，不能靠"孩子那次 ask"——那只说明他排第几
       if (ev.type === "order" && ev.day === 1 && day1First == null) day1First = ev.order[0].id;
     },
@@ -92,6 +103,7 @@ console.log("── 事实闸门 ──");
 for (const c of cases) console.log(`  ${c.pass ? "✓" : "×"} ${c.label} → ${c.got}${c.fix ? `（改成：${c.fix}）` : ""}`);
 console.log(`  ${ghostOk.ok ? "✓" : "×"} 小幽灵发言放行`);
 console.log("── 流程 ──");
+console.log(`  主角身份分布：${JSON.stringify(humanRoles)}（平民必须是 0）`);
 console.log(`  第1天首位发言分布：${JSON.stringify(firstSpeakers)}（应被打散，不能全是 1）`);
 console.log(`  出现过小幽灵的局：${ghostGames}/${N} 局 · 幽灵发言请求 ${ghostAsks} 次`);
 console.log(`  审计错误：${auditErrors.length} 条`);
@@ -99,4 +111,6 @@ auditErrors.slice(0, 5).forEach((e) => console.log(`    × ${e}`));
 console.log(`  闸门：检查 ${gateStats.checked} · 拦截 ${gateStats.rejected}（${JSON.stringify(gateStats.byCode)}）`);
 
 const orderSpread = Object.keys(firstSpeakers).length;
-process.exit(bad.length === 0 && ghostOk.ok && auditErrors.length === 0 && orderSpread > 1 ? 0 : 1);
+process.exit(
+  bad.length === 0 && ghostOk.ok && auditErrors.length === 0 && orderSpread > 1 && plainDealt === 0 ? 0 : 1
+);

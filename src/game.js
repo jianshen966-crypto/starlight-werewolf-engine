@@ -52,6 +52,31 @@ function shuffle(arr) {
   return a;
 }
 
+/**
+ * 发牌。孩子模式下主角必须拿到「有身份」的牌。
+ *
+ * 平民对小主角来说等于没有这一局：夜里没有任何需要他做的事，白天也只能说
+ * "我是好人"，他实际上是被排除在游戏之外的。所以先从特殊身份（小狼 / 预言家 /
+ * 女巫）里随机抽一张塞给他，再从牌堆里删掉同名的一张 —— 注意不是"把平民换成
+ * 女巫"，那样牌型会变成 2 狼 + 2 女巫，胜负计算全歪。删一张同名牌才能保持
+ * 原始牌型（2 狼 + 1 预 + 1 巫 + 2 民）不变。
+ */
+export function dealRoles(count, humanSeat) {
+  const pool = shuffle(ROLES).slice(0, count);
+  const idx = humanSeat == null ? -1 : Number(humanSeat) - 1;
+  if (idx < 0 || idx >= count) return pool; // 观战模式 / 座位越界：保持纯随机
+  // 按"身份种类"等概率，不按牌的张数：牌堆里有两张小狼，若按张数抽，
+  // 孩子一半的对局都在撒谎。三种身份各 1/3 对 5~9 岁更合适。
+  const specials = [...new Set(pool.filter((r) => r !== "平民"))];
+  if (!specials.length) return pool;
+  const pick = specials[Math.floor(Math.random() * specials.length)];
+  const rest = [...pool];
+  rest.splice(rest.indexOf(pick), 1);
+  const filled = shuffle(rest);
+  let k = 0;
+  return pool.map((_, i) => (i === idx ? pick : filled[k++]));
+}
+
 function privFor(player, players, role) {
   if (role === "狼人") {
     return { teammates: players.filter((p) => p.role === "狼人" && p.id !== player.id).map((p) => ({ id: p.id, name: p.name })) };
@@ -91,8 +116,8 @@ export async function playGame({
     }
   };
 
-  // 洗牌发牌
-  const roles = shuffle(ROLES);
+  // 洗牌发牌（孩子模式的座位一定会拿到特殊身份，见 dealRoles）
+  const roles = dealRoles(PLAYERS.length, seat);
   const players = PLAYERS.map((p, i) => ({ ...p, role: roles[i], alive: true }));
   const state = {
     day: 0,

@@ -77,10 +77,8 @@
     padding-top:calc(10px + env(safe-area-inset-top));z-index:30;pointer-events:none}
   .pill{padding:6px 12px;border-radius:999px;font-size:clamp(11px,1.6vmin,14px);
     background:rgba(10,14,30,.66);border:1px solid var(--line);backdrop-filter:blur(8px)}
-  #role-pill{border-color:rgba(183,148,244,.6);color:#d9c8ff}
   #hud .spacer{flex:1}
   #mute-btn{pointer-events:auto;cursor:pointer;color:#fff}
-
   /* ---------- 旁白 ---------- */
   #narration{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(14px + env(safe-area-inset-bottom));
     width:min(760px,92vw);text-align:center;font-size:clamp(13px,1.9vmin,17px);line-height:1.5;
@@ -130,6 +128,74 @@
   .roster b{font-weight:600}
   .roster .wolf b{color:#ff9d9d}
   .roster .good b{color:#9ee6b5}
+
+  /* ---------- 身份卡：开局翻开，随后飞到最左侧常驻 ---------- */
+  #role-reveal{position:fixed;inset:0;z-index:70;display:flex;flex-direction:column;
+    align-items:center;justify-content:center;gap:22px}
+  #role-reveal[hidden]{display:none}
+  #role-reveal .rc-backdrop{position:absolute;inset:0;background:rgba(4,7,16,.76);
+    backdrop-filter:blur(9px);transition:opacity .22s ease}
+  #role-reveal.leaving .rc-backdrop,#role-reveal.leaving .rc-hint{opacity:0}
+  .rc-flip{position:relative;z-index:1;width:min(292px,72vw);aspect-ratio:5/7;cursor:pointer;
+    transform-style:preserve-3d;transform:rotateY(0deg);
+    transition:transform .62s cubic-bezier(.34,.9,.28,1),opacity .22s ease .3s}
+  .rc-flip.flipped{transform:rotateY(180deg)}
+  .rc-hint{position:relative;z-index:1;font-size:clamp(12px,1.8vmin,15px);
+    color:rgba(244,241,232,.7);letter-spacing:.08em;transition:opacity .2s ease}
+  .rc-face{position:absolute;inset:0;border-radius:20px;overflow:hidden;
+    backface-visibility:hidden;-webkit-backface-visibility:hidden;
+    display:flex;flex-direction:column;align-items:center;justify-content:center;
+    box-shadow:0 20px 55px rgba(0,0,0,.55),inset 0 0 0 1px rgba(255,255,255,.16)}
+  .rc-back{background:
+      radial-gradient(circle at 50% 42%,rgba(255,214,120,.16),transparent 62%),
+      repeating-linear-gradient(45deg,rgba(255,255,255,.05) 0 6px,transparent 6px 12px),
+      linear-gradient(160deg,#1b2445,#0a0f21 62%,#241a3d)}
+  .rc-back .crest{font-size:clamp(46px,9vmin,64px);color:var(--gold);
+    text-shadow:0 0 30px rgba(255,214,120,.6)}
+  .rc-back .bt{margin-top:16px;font-size:clamp(13px,1.9vmin,16px);letter-spacing:.42em;
+    padding-left:.42em;color:rgba(255,255,255,.6)}
+  .rc-front{transform:rotateY(180deg);padding:22px 16px;gap:6px;text-align:center;
+    background:
+      radial-gradient(circle at 50% 16%,rgba(255,255,255,.2),transparent 58%),
+      linear-gradient(168deg,var(--c1,#54401b),var(--c2,#241b0c))}
+  .rc-front::after{content:"";position:absolute;inset:10px;border-radius:14px;
+    border:1px solid rgba(255,255,255,.22);pointer-events:none}
+  /* 一点点星屑，让牌面不像一块纯色背景板 */
+  .rc-front::before{content:"";position:absolute;inset:0;pointer-events:none;opacity:.7;
+    background:
+      radial-gradient(circle at 18% 22%,rgba(255,255,255,.55) 0 1.2px,transparent 2.2px),
+      radial-gradient(circle at 82% 15%,rgba(255,255,255,.45) 0 1px,transparent 2px),
+      radial-gradient(circle at 76% 80%,rgba(255,255,255,.4) 0 1.2px,transparent 2.2px),
+      radial-gradient(circle at 24% 85%,rgba(255,255,255,.45) 0 1px,transparent 2px),
+      radial-gradient(circle at 50% 6%,rgba(255,255,255,.35) 0 1px,transparent 2px)}
+  .rc-ribbon{font-size:clamp(10px,1.5vmin,12px);letter-spacing:.3em;padding-left:.3em;
+    color:rgba(255,255,255,.66)}
+  .rc-orb{font-size:clamp(56px,11vmin,76px);line-height:1.1;
+    filter:drop-shadow(0 6px 18px rgba(0,0,0,.5))}
+  .rc-name{font-size:clamp(24px,4.4vmin,32px);font-weight:800;letter-spacing:.1em;padding-left:.1em;
+    color:#fff;text-shadow:0 2px 14px rgba(0,0,0,.55)}
+  .rc-seat{font-size:clamp(10px,1.5vmin,12px);color:rgba(255,214,120,.92);letter-spacing:.08em}
+  .rc-line{margin-top:6px;font-size:clamp(12px,1.75vmin,14px);line-height:1.65;
+    color:rgba(255,255,255,.9)}
+  .rc-camp{margin-top:10px;padding:3px 12px;border-radius:999px;
+    font-size:clamp(10px,1.5vmin,12px);border:1px solid rgba(255,255,255,.3);
+    color:rgba(255,255,255,.85)}
+
+  /* 常驻小卡：贴在屏幕最左侧，随时能确认"我是谁" */
+  #role-mini{position:fixed;left:max(8px,env(safe-area-inset-left));
+    top:calc(54px + env(safe-area-inset-top));z-index:35;
+    width:clamp(60px,9vmin,84px);aspect-ratio:5/7;border-radius:14px;padding:6px 4px;
+    display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;
+    border:1px solid rgba(255,255,255,.3);color:#fff;cursor:pointer;
+    background:linear-gradient(168deg,var(--c1,#54401b),var(--c2,#241b0c));
+    box-shadow:0 8px 22px rgba(0,0,0,.5),inset 0 0 0 1px rgba(255,255,255,.12);
+    transition:transform .18s ease}
+  #role-mini[hidden]{display:none}
+  #role-mini:active{transform:scale(.93)}
+  #role-mini .e{font-size:clamp(19px,3.6vmin,26px);line-height:1}
+  #role-mini .t{font-size:clamp(9px,1.45vmin,12px);line-height:1.15;text-align:center;
+    color:rgba(255,255,255,.95)}
+  #role-mini .u{font-size:clamp(8px,1.2vmin,10px);color:rgba(255,214,120,.95);line-height:1}
 </style>
 </head>
 <body>
@@ -139,10 +205,24 @@
 
 <header id="hud">
   <div class="pill" id="phase-pill">准备开始</div>
-  <div class="pill" id="role-pill" hidden>你的身份：</div>
   <div class="spacer"></div>
   <button class="pill" id="mute-btn">🔊 声音开</button>
 </header>
+
+<!-- 身份卡：开局正面翻给自己看，随后缩小停到最左侧常驻 -->
+<button id="role-mini" hidden aria-label="看看我的身份"></button>
+
+<div id="role-reveal" hidden>
+  <div class="rc-backdrop"></div>
+  <div class="rc-flip" id="rc-flip">
+    <div class="rc-face rc-back">
+      <div class="crest">✦</div>
+      <div class="bt">身 份 牌</div>
+    </div>
+    <div class="rc-face rc-front" id="rc-front"></div>
+  </div>
+  <div class="rc-hint">点一下，收好这张牌</div>
+</div>
 
 <div id="narration">准备好了吗？点下面的按钮，坐上 1 号座位吧。</div>
 
@@ -188,10 +268,31 @@ const ROLE_INTRO = {
   平民: "你是平民，没有特殊能力，但你的耳朵和眼睛就是最好的武器。",
 };
 
+// 身份卡的正反面素材。孩子模式下主角不会拿到平民（服务端 dealRoles 保证），
+// 但观战/异常兜底仍然留一张，免得牌面空白。
+const ROLE_CARDS = {
+  狼人: {
+    emoji: "🐺", label: "调皮小狼", camp: "小狼阵营", c1: "#6a2230", c2: "#2a0d15",
+    line: "每晚和同伴一起，<br>选一位小伙伴去恶作剧",
+  },
+  预言家: {
+    emoji: "🔮", label: "预言家", camp: "好人阵营", c1: "#3f2a78", c2: "#171233",
+    line: "每晚可以查看一位小伙伴，<br>他是不是小狼",
+  },
+  女巫: {
+    emoji: "🧪", label: "女巫", camp: "好人阵营", c1: "#14513f", c2: "#082018",
+    line: "一瓶解药、一瓶瞌睡药水，<br>每瓶只能用一次",
+  },
+  平民: {
+    emoji: "👒", label: "平民", camp: "好人阵营", c1: "#54401b", c2: "#241b0c",
+    line: "没有特殊能力，<br>靠眼睛和耳朵找出小狼",
+  },
+};
+
 const $ = (id) => document.getElementById(id);
 const stage = $("stage"), seatsEl = $("seats"), dock = $("dock");
 const dockTitle = $("dock-title"), dockSub = $("dock-sub"), dockBody = $("dock-body");
-const narration = $("narration"), phasePill = $("phase-pill"), rolePill = $("role-pill");
+const narration = $("narration"), phasePill = $("phase-pill");
 
 let GID = null;
 let MY_SEAT = 1;
@@ -416,6 +517,118 @@ function clearPicks() {
   document.querySelectorAll(".seat.pick,.seat.chosen").forEach((el) => el.classList.remove("pick", "chosen"));
 }
 
+/* ==================== 身份卡 ==================== */
+// 流程：牌背亮一下 → 翻面（这一刻才念"你是预言家"）→ 点一下收好 →
+// 用 FLIP 位移把这张牌真的"飞"到最左侧，缩小成常驻小卡。
+// 小卡一直留着，孩子中途忘了自己是谁，点一下还能再看一次。
+const roleReveal = $("role-reveal"), roleMini = $("role-mini");
+const rcFlip = $("rc-flip"), rcFront = $("rc-front");
+let rcOpen = false;
+let rcRevealAt = 0;
+let rcPendingSay = null;
+let rcFlipTimer = null, rcAutoTimer = null;
+
+function paintRole(role, seat) {
+  const c = ROLE_CARDS[role] || ROLE_CARDS.平民;
+  const seatName = (SEATS.find((s) => s.id === seat) || {}).name || "";
+  rcFront.style.setProperty("--c1", c.c1);
+  rcFront.style.setProperty("--c2", c.c2);
+  rcFront.innerHTML = `
+    <div class="rc-ribbon">你 的 身 份</div>
+    <div class="rc-orb">${c.emoji}</div>
+    <div class="rc-name">${c.label}</div>
+    <div class="rc-seat">${seat} 号 · ${seatName}</div>
+    <div class="rc-line">${c.line}</div>
+    <div class="rc-camp">${c.camp}</div>`;
+  roleMini.style.setProperty("--c1", c.c1);
+  roleMini.style.setProperty("--c2", c.c2);
+  roleMini.innerHTML =
+    `<span class="e">${c.emoji}</span><span class="t">${c.label}</span><span class="u">${seat} 号</span>`;
+}
+
+function revealRole(role, say) {
+  if (!role) return;
+  paintRole(role, MY_SEAT);
+  // 先把上一轮飞行留下的位移/透明度清干净，否则这张牌会从左上角飞回来
+  rcFlip.style.transition = "none";
+  rcFlip.style.transform = "";
+  rcFlip.style.opacity = "";
+  rcFlip.classList.remove("flipped");
+  void rcFlip.offsetWidth; // 强制重排：让"复位"本身不产生反向翻牌动画
+  rcFlip.style.transition = "";
+
+  roleReveal.hidden = false;
+  roleReveal.classList.remove("leaving");
+  roleMini.hidden = true;
+  rcOpen = true;
+  rcRevealAt = Date.now();
+  rcPendingSay = say || null;
+  clearTimeout(rcFlipTimer);
+  clearTimeout(rcAutoTimer);
+
+  rcFlipTimer = setTimeout(() => {
+    rcFlip.classList.add("flipped");
+    if (rcPendingSay) {
+      const s = rcPendingSay;
+      rcPendingSay = null;
+      enqueue({ kind: "say", text: s, voice: "narrator" });
+    }
+  }, 460);
+  // 兜底自动收起：孩子不点，也不能让这张牌一直挡着动作坞
+  rcAutoTimer = setTimeout(() => collapseRole(), 12000);
+}
+
+function collapseRole(force = false) {
+  if (!rcOpen) return;
+  // 翻面前那 0.6 秒拦住误触：刚出现就被点掉，孩子根本来不及看清自己是谁。
+  // 但"该做决定了"是外部强制的，不能等。
+  if (!force && Date.now() - rcRevealAt < 600) return;
+  rcOpen = false;
+  clearTimeout(rcFlipTimer);
+  clearTimeout(rcAutoTimer);
+  // 还没来得及翻面就被收走（极少见）：身份念白不能丢，补进队列
+  if (rcPendingSay) {
+    const s = rcPendingSay;
+    rcPendingSay = null;
+    enqueue({ kind: "say", text: s, voice: "narrator" });
+  }
+
+  // FLIP：测量大卡当前位置和小卡目标位置，换算成位移 + 缩放，
+  // 让"飞过去"是连续的一段轨迹，而不是这里消失、那里出现
+  const from = rcFlip.getBoundingClientRect();
+  roleMini.hidden = false;
+  roleMini.style.opacity = "0";
+  const to = roleMini.getBoundingClientRect();
+  const dx = to.left + to.width / 2 - (from.left + from.width / 2);
+  const dy = to.top + to.height / 2 - (from.top + from.height / 2);
+  const scale = from.width ? to.width / from.width : 0.24;
+
+  rcFlip.style.transition = "transform .5s cubic-bezier(.45,.05,.25,1),opacity .22s ease .3s";
+  // 保持翻开的朝向，只叠加位移与缩放
+  rcFlip.style.transform = `translate(${dx}px,${dy}px) scale(${scale}) rotateY(180deg)`;
+  rcFlip.style.opacity = "0";
+  roleReveal.classList.add("leaving");
+
+  setTimeout(() => {
+    roleReveal.hidden = true;
+    roleReveal.classList.remove("leaving");
+    rcFlip.style.transition = "none";
+    rcFlip.style.transform = "";
+    rcFlip.style.opacity = "";
+    rcFlip.classList.remove("flipped");
+    void rcFlip.offsetWidth;
+    rcFlip.style.transition = "";
+    roleMini.style.opacity = "";
+  }, 540);
+}
+
+roleReveal.onclick = () => collapseRole();
+// 小卡是"再确认一次"的入口：只念身份名，不把整段介绍再播一遍打断对局
+roleMini.onclick = () => {
+  const c = ROLE_CARDS[MY_ROLE] || ROLE_CARDS.平民;
+  revealRole(MY_ROLE, `你是${c.label}。`);
+};
+
 /* ==================== 动作坞 ==================== */
 function openDock(title, sub) {
   dockTitle.textContent = title || "";
@@ -474,6 +687,10 @@ async function submit(body) {
 /* ==================== 四种"轮到你" ==================== */
 function showAsk(p) {
   return new Promise((resolve) => {
+    // 动作坞要弹出来了，身份卡必须先让位 —— 它盖在坞上面，不收起来孩子点不到按钮。
+    // 放在这里而不是收到 ask 事件时收：ask 的旁白还排在播放队列里，
+    // 卡着这一刻收，孩子正好一边听"你是预言家"一边看完牌面。
+    collapseRole(true);
     const done = (body) => { submit(body).then(resolve); };
     const kind = p.kind || p.type; // 外层 type 固定是 "ask"，具体动作在 kind
 
@@ -655,12 +872,9 @@ function handle(ev) {
       MY_ROLE = me && me.role;
       aliveSet = new Set((ev.players || []).filter((p) => p.alive !== false).map((p) => p.id));
       renderSeats();
-      if (MY_ROLE) {
-        rolePill.hidden = false;
-        rolePill.textContent = `你的身份：${MY_ROLE}`;
-      }
-      // deal 的"你是预言家"这句由下面的 intro 播放（服务端也会给 say）
-      enqueue({ kind: "say", text: ev.say || ROLE_INTRO[MY_ROLE] || "", voice: "narrator" });
+      // 发牌 → 翻开看牌 → 收好飞到最左侧。身份念白挪到"翻面那一刻"，
+      // 原来是 deal 一进来就念，孩子还在看牌背就听见了"你是预言家"。
+      revealRole(MY_ROLE, ev.say || ROLE_INTRO[MY_ROLE] || "");
       break;
     }
 
@@ -715,6 +929,7 @@ function handle(ev) {
     }
 
     case "ask":
+      // 卡片不在这里收：这一步的旁白还排在队列里，等真正弹出动作坞那一刻再让位
       enqueue({ kind: "ask", payload: ev });
       break;
 
@@ -782,7 +997,11 @@ async function start() {
     $("end-screen").hidden = true;
     document.body.classList.remove("night");
     phasePill.textContent = "准备开始";
-    rolePill.hidden = true;
+    rcOpen = false;
+    clearTimeout(rcFlipTimer);
+    clearTimeout(rcAutoTimer);
+    roleReveal.hidden = true;
+    roleMini.hidden = true;
     aliveSet = new Set(SEATS.map((s) => s.id));
     renderSeats();
     connect();
