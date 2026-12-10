@@ -1,8 +1,9 @@
 // 角色智能体：目标 + 信念 + 记忆 → 动作。LLM 失败自动降级到规则替身。
 import { chatJSON } from "./llm.js";
-import { systemPrompt, speakPrompt, votePrompt, nightPrompt } from "./prompt.js";
+import { systemPrompt, speakPrompt, votePrompt, nightPrompt, memoryBlock } from "./prompt.js";
 import { mockDecision } from "./mock.js";
 import { gate, silenceLine } from "./judge.js";
+import { snapshot, diffState } from "./delta.js";
 
 export class Agent {
   constructor(player, role, priv) {
@@ -13,6 +14,7 @@ export class Agent {
     this.notebook = ""; // L1/L2：第一人称散文记忆，本局可写
     this.impressions = {}; // 名字 → 一句话风格印象（只写风格，绝不写身份）
     this.memoryWrites = 0; // 诊断：成功写入几次
+    this.seen = null; // DELTA：上次看到的局面快照
     this.system = systemPrompt(this);
     this.failures = 0;
     this.mockUsed = 0;
@@ -118,10 +120,24 @@ export class Agent {
     }
   }
 
+  /**
+   * 动态内容（局面增量 + 私有信息 + 记忆）全走 user 侧。
+   * system 一局内逐字节固定 —— DeepSeek 前缀缓存才能整段命中。
+   */
+  deltaWithMemory(state) {
+    const delta = diffState(this.seen, state, this.player.id);
+    this.seen = snapshot(state);
+    // 私有信息在 system 尾部（每夜才变），不放 user —— user 一开头就变会让缓存全丢
+    const mem = memoryBlock(this);
+    return mem ? `${delta}\n\n${mem}` : delta;
+  }
+
   async speak(state) {
-    const raw = await this._ask(speakPrompt(this, state), "speak", state);
-    // 观察独立于发言：哪怕这句话被闸门拒了，印象仍然有效；有更新才重建 system
-    if (this.remember(raw, state)) this.refreshSystem();
+    const delta = this.deltaWithMemory(state);
+    const raw = await this._ask(speakPrompt(this, state, delta), "speak", state);
+    // 观察独立于发言：哪怕这句话被闸门拒了，印象仍然有效。
+    // P0-2：记忆改走 user 侧的 DELTA，system 保持一局内逐字节固定以命中缓存。
+    this.remember(raw, state);
     const action = {
       type: "speak",
       day: state.day,
@@ -167,7 +183,8 @@ export class Agent {
   }
 
   async vote(state) {
-    const raw = await this._ask(votePrompt(this, state), "vote", state);
+    const delta = this.deltaWithMemory(state);
+    const raw = await this._ask(votePrompt(this, state, delta), "vote", state);
     const legal = state.players.filter((p) => p.alive && p.id !== this.player.id).map((p) => p.id);
     const action = { type: "vote", day: state.day, target: Number(raw.vote), legal };
     let fallback = raw._fallback || null;

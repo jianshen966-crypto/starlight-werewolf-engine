@@ -48,12 +48,14 @@ export function audit(state) {
   const errors = [];
   const warnings = [];
   // 量化指标：光看"没报错"不够，要看好人有没有真的在传递信息
-  const metrics = { seerSpeaks: 0, seerClaimed: 0, deadMentions: 0 };
+  const metrics = { seerSpeaks: 0, seerClaimed: 0, deadMentions: 0, ghostSpeaks: 0 };
 
   for (const ev of state.events) {
     if (ev.type === "speak") {
       const who = `${ev.id}号 ${ev.name}（${ROLE_LABEL[ev.role]}）`;
-      if (!ev.alive) errors.push(`死人说话：${who}`);
+      // 小幽灵是有意的例外：孩子出局后还能说话，只是没有投票权
+      if (!ev.alive && !ev.ghost) errors.push(`死人说话：${who}`);
+      if (ev.ghost) metrics.ghostSpeaks += 1;
       if (ev.role === "狼人" && SELF_REVEAL.test(ev.speech)) {
         errors.push(`狼自曝：${who}「${ev.speech}」`);
       }
@@ -109,12 +111,60 @@ function reject(code) {
   return { ok: false, code };
 }
 
+// ====== 事实核对：嘴里说的号码，必须来自他真做过的事 ======
+// 实测穿帮里最伤的一类不是"说了不该说的"，而是"说了一个不存在的号码"：
+// 女巫救了 3 号、嘴上念 5 号，孩子当场发现对不上，整局的信任就塌了。
+// 这条只拦"第一人称的救援/查验声明"，不做全句号码白名单 ——
+// 否则"我刚才听 3 号说话"这种正常引用也会被误杀。
+const SAVE_NUM = /救(?:的|了|过|的是|就是)?\s*([1-6])\s*号|([1-6])\s*号[^，。！？]{0,8}是我(?:救|用解药救)的/g;
+const SELF_CHECK_NUM = /我(?:昨晚|今天|刚才)?(?:查验|查)(?:过|了|的是)?\s*([1-6])\s*号/g;
+
+function numsMatching(re, speech) {
+  const out = [];
+  for (const m of String(speech).matchAll(re)) {
+    const n = Number(m[1] || m[2]);
+    if (Number.isInteger(n)) out.push(n);
+  }
+  return out;
+}
+
+/** 返回 null 表示核对通过；否则返回 { code, fix } —— fix 是一句真实、安全、可以顶上去的台词 */
+function checkFacts(speech, agent) {
+  if (!agent?.priv) return null;
+
+  if (agent.role === "女巫") {
+    const saved = (agent.priv.witchLog || []).filter((e) => e.action === "save").map((e) => e.victimId);
+    const claimed = numsMatching(SAVE_NUM, speech);
+    const lies = claimed.filter((n) => !saved.includes(n));
+    if (lies.length) {
+      const last = saved[saved.length - 1];
+      return {
+        code: "FACT_SAVE_LIE",
+        fix: last
+          ? `昨晚被小狼盯上的是 ${last} 号，是我用解药救了他。`
+          : "我还没有用过解药，我先听听大家怎么说。",
+      };
+    }
+  }
+
+  if (agent.role === "预言家") {
+    const checked = (agent.priv.checks || []).map((c) => c.id);
+    const claimed = numsMatching(SELF_CHECK_NUM, speech);
+    if (claimed.some((n) => !checked.includes(n))) {
+      return { code: "FACT_CHECK_LIE", fix: "我查到的结果我等一下说清楚，先听听大家怎么说。" };
+    }
+  }
+
+  return null;
+}
+
 export function gate(action, state, agent) {
   gateStats.checked += 1;
   if (!action || typeof action !== "object") return reject("BAD_ACTION");
 
   if (action.type === "speak") {
-    if (!agent?.player?.alive) return reject("DEAD");
+    // 小幽灵例外：孩子出局后还能说话，只是不能投票
+    if (!agent?.player?.alive && !action.ghost) return reject("DEAD");
     if (state.day !== action.day) return reject("STALE");
     const speech = String(action.speech ?? "").trim();
     if (!speech) return reject("EMPTY");
@@ -125,6 +175,8 @@ export function gate(action, state, agent) {
     if (SKILL_CLAIM.test(speech) && !["预言家", "女巫"].includes(agent.role)) {
       return reject("ROLE_CLAIM");
     }
+    const fact = checkFacts(speech, agent);
+    if (fact) return { ...reject(fact.code), fix: fact.fix };
     return { ok: true };
   }
 

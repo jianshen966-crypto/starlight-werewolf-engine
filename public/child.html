@@ -48,6 +48,12 @@
   .seat.human .tag{border-color:rgba(255,214,120,.55);background:rgba(60,44,10,.6)}
   .seat.dead{opacity:.42;filter:grayscale(1)}
   .seat.dead .tag::after{content:" · 休息中";color:#bbb}
+  /* 小幽灵：出局的小主角还能说话，视觉上要一眼看出来"他还在，但已经不在场上了" */
+  .seat.dead.ghost{opacity:.72;filter:grayscale(.45)}
+  .seat.dead.ghost .tag::after{content:" · 小幽灵";color:#c9b4ff}
+  .seat.ghost .ring{border-color:rgba(183,148,244,.6);box-shadow:0 0 16px rgba(183,148,244,.45);
+    animation:float 3.4s ease-in-out infinite}
+  @keyframes float{0%,100%{transform:translateY(0)}50%{transform:translateY(-5px)}}
   .seat.talk .ring{border-color:var(--gold);background:rgba(255,214,120,.10);
     box-shadow:0 0 0 5px rgba(255,214,120,.22),0 0 26px rgba(255,214,120,.6);transform:scale(1.1)}
   .seat.pick .ring{border-color:var(--mint);cursor:pointer;background:rgba(126,224,160,.10);
@@ -250,7 +256,78 @@ async function playSpeech(text, voice, seatId) {
   if (seatId) markTalking(null);
 }
 
-/* ==================== 播放队列：一句接一句，绝不叠音 ==================== */
+/* ==================== 用孩子自己的声音说 ==================== */
+// 语音合成念出来的是"座位的声音"，不是孩子的声音。这一步让他在点完之后自己开口：
+// 录一小段（最多 6 秒，纯本地播放，不上传），直接用在自己这一句上。
+// 断网、拒绝麦克风、浏览器不支持 —— 任何一种失败都静默退回合成音，绝不卡住流程。
+let micStream = null;
+let clipForNextSpeech = null;
+let clipAt = 0;
+const clipPlayer = new Audio();
+const MIC_OK = !!(navigator.mediaDevices && window.MediaRecorder);
+
+async function startRecording(maxMs = 6000) {
+  if (!micStream) micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  const chunks = [];
+  const rec = new MediaRecorder(micStream);
+  rec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+  const blob = new Promise((resolve) => {
+    rec.onstop = () => resolve(new Blob(chunks, { type: rec.mimeType || "audio/webm" }));
+  });
+  rec.start();
+  const timer = setTimeout(() => { try { if (rec.state !== "inactive") rec.stop(); } catch (e) {} }, maxMs);
+  const stop = () => {
+    clearTimeout(timer);
+    try { if (rec.state !== "inactive") rec.stop(); } catch (e) {}
+  };
+  return { stop, blob };
+}
+
+function playClip(url) {
+  return new Promise((resolve) => {
+    let done = false;
+    const fin = () => { if (!done) { done = true; resolve(); } };
+    clipPlayer.onended = fin;
+    clipPlayer.onerror = fin;
+    clipPlayer.src = url;
+    clipPlayer.play().catch(fin);
+    setTimeout(fin, 12000);
+  });
+}
+
+/** 录音按钮：录完把音频存给"下一句自己说的话"，然后照常提交 */
+function micButton(toBody, done) {
+  const btn = document.createElement("button");
+  btn.className = "opt";
+  btn.innerHTML = `<span class="ico">🎤</span><span>我自己说这句话</span>`;
+  btn.onclick = async () => {
+    btn.disabled = true;
+    try {
+      dockTitle.textContent = "对着话筒说一遍";
+      dockSub.textContent = "说完点「我说完啦」，大家就能听见你的声音。";
+      dockBody.innerHTML = "";
+      const { stop, blob } = await startRecording(6000);
+      const hear = addOpt({ text: "🔴 正在听你说…（最多 6 秒）", icon: "🎙", disabled: true, onClick: () => {} });
+      addOpt({ text: "我说完啦", icon: "✅", cls: "primary", onClick: () => stop() });
+      const recorded = await blob;
+      hear.disabled = true;
+      if (recorded && recorded.size > 1200) {
+        if (clipForNextSpeech) URL.revokeObjectURL(clipForNextSpeech);
+        clipForNextSpeech = URL.createObjectURL(recorded);
+        clipAt = Date.now();
+      }
+    } catch (e) {
+      // 没麦克风 / 被拒绝 / 不支持 —— 一句话都不说，直接照常提交
+    }
+    done(toBody());
+  };
+  return btn;
+}
+
+function canUseMic() {
+  return MIC_OK && !muted;
+}
+
 const queue = [];
 let pumping = false;
 
@@ -266,7 +343,16 @@ async function pump() {
     const it = queue.shift();
     if (it.kind === "say") {
       narration.textContent = it.text;
-      await playSpeech(it.text, it.voice, it.seat);
+      if (it.clip && !muted) {
+        // 这一句用孩子自己的录音，不走合成音
+        if (it.seat) markTalking(it.seat, it.text);
+        await playClip(it.clip);
+        if (it.seat) markTalking(null);
+        URL.revokeObjectURL(it.clip);
+      } else {
+        if (it.clip) URL.revokeObjectURL(it.clip);
+        await playSpeech(it.text, it.voice, it.seat);
+      }
     }
     else if (it.kind === "ask") {
       if (it.payload.say) await playSpeech(it.payload.say, it.payload.voice, null);
@@ -303,6 +389,12 @@ function updateMarks() {
     el.classList.toggle("dead", !aliveSet.has(s.id));
     el.classList.toggle("human", s.id === MY_SEAT);
   });
+}
+
+/** 出局不再等于"退出游戏"：座位挂上小幽灵标记，他还剩一次发言 */
+function markGhost(id) {
+  const el = $(`seat-${id}`);
+  if (el) el.classList.add("ghost");
 }
 
 function markTalking(seatId, text) {
@@ -427,24 +519,42 @@ function showAsk(p) {
     }
 
     if (kind === "speak") {
-      openDock("轮到你说啦", "点一句你想说的话。选「我怀疑」之后再点你怀疑的小伙伴。");
+      const ghost = !!p.ghost;
+      openDock(
+        ghost ? "小幽灵，说一句吧" : "轮到你说啦",
+        ghost
+          ? "你已经去休息了，但还能说一句话，大家都听得见 —— 只是不能投票。"
+          : "点一句你想说的话。选「我怀疑」之后再点你怀疑的小伙伴。"
+      );
+      const pickCard = (card) => {
+        if (!card.needsSeat) {
+          // 先给一个确认步骤：孩子会误触，而且这一步是他"自己开口"的入口
+          dockBody.innerHTML = "";
+          dockSub.textContent = "就说这句吗？也可以用自己的声音说一遍。";
+          addOpt({
+            text: card.label, icon: "💬", cls: "primary",
+            onClick: () => done({ type: "speak", cardId: card.id }),
+          });
+          if (canUseMic()) dockBody.appendChild(micButton(() => ({ type: "speak", cardId: card.id }), done));
+          return;
+        }
+        dockBody.innerHTML = "";
+        dockTitle.textContent = "你怀疑谁？";
+        dockSub.textContent = "点一下你觉得可疑的小伙伴。";
+        seatPicker(
+          (card.seats || []).map((s) => s.id),
+          (id) => `就说 ${id} 号`,
+          (id) => ({ type: "speak", cardId: card.id, target: id }),
+          done,
+          () => ({ type: "speak", cardId: card.id }),
+          true
+        );
+      };
       (p.cards || []).forEach((card, i) => {
         addOpt({
           text: card.label,
           icon: ["💬", "🔍", "🌙", "🛡️"][i % 4],
-          onClick: () => {
-            if (!card.needsSeat) return done({ type: "speak", cardId: card.id });
-            dockBody.innerHTML = "";
-            dockTitle.textContent = "你怀疑谁？";
-            dockSub.textContent = "点一下你觉得可疑的小伙伴。";
-            seatPicker(
-              (card.seats || []).map((s) => s.id),
-              (id) => `就说 ${id} 号`,
-              (id) => ({ type: "speak", cardId: card.id, target: id }),
-              done,
-              () => ({ type: "speak", cardId: card.id })
-            );
-          },
+          onClick: () => pickCard(card),
         });
       });
       return;
@@ -478,7 +588,7 @@ function showAsk(p) {
  * onEmpty 是安全阀：候选为空时（预言家查完了人、药水没有可下手的对象），
  * 必须给一个能点的出口，否则屏幕会停在一个点不动的提示上，孩子只能干等三分钟。
  */
-function seatPicker(ids, label, toBody, done, onEmpty) {
+function seatPicker(ids, label, toBody, done, onEmpty, micAble) {
   clearPicks();
   const slot = document.createElement("div");
   dockBody.prepend(slot);
@@ -501,6 +611,8 @@ function seatPicker(ids, label, toBody, done, onEmpty) {
       btn.onclick = () => done(toBody(id));
       slot.innerHTML = "";
       slot.appendChild(btn);
+      // 发言这一档额外给一个"用自己的声音说"的入口；投票/夜间选人不需要
+      if (micAble && canUseMic()) slot.appendChild(micButton(() => toBody(id), done));
       dockSub.textContent = "选好了就点下面这个按钮。";
     };
   });
@@ -561,6 +673,7 @@ function handle(ev) {
     case "dawn":
       (ev.deaths || []).forEach((d) => aliveSet.delete(d.id));
       updateMarks();
+      if (ev.humanOut) markGhost(MY_SEAT);
       if (ev.say) enqueue({ kind: "say", text: ev.say, voice: ev.voice });
       break;
 
@@ -569,15 +682,22 @@ function handle(ev) {
       if (ev.say) enqueue({ kind: "say", text: ev.say, voice: ev.voice });
       break;
 
-    case "speech":
-      enqueue({ kind: "say", text: ev.say || ev.speech, voice: ev.voice || `p${ev.id}`, seat: ev.id });
+    case "speech": {
+      // 轮到孩子自己那一句时，如果刚才录了音，就播他自己的声音，而不是合成音
+      let clip = null;
+      if (ev.human && clipForNextSpeech && Date.now() - clipAt < 90000) {
+        clip = clipForNextSpeech;
+        clipForNextSpeech = null;
+      }
+      enqueue({ kind: "say", text: ev.say || ev.speech, voice: ev.voice || `p${ev.id}`, seat: ev.id, clip });
       break;
+    }
 
     case "out":
       aliveSet.delete(ev.id);
       updateMarks();
+      if (ev.human) markGhost(ev.id);
       if (ev.say) enqueue({ kind: "say", text: ev.say, voice: ev.voice });
-      if (ev.human) enqueue({ kind: "say", text: "你去休息啦，别担心，还能看看大家接下来怎么说。", voice: "narrator" });
       break;
 
     case "vote": {

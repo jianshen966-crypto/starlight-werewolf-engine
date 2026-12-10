@@ -15,7 +15,11 @@ const UA =
 /** 角色音色：和原版游戏的人物性格一一对应（软糯/精神/沉稳/憨厚/慵懒/反差） */
 export const VOICES = {
   narrator: { name: "zh-CN-XiaoxiaoNeural", rate: "+0%", pitch: "+0Hz" },
-  p1: { name: "zh-CN-XiaoxiaoNeural", rate: "+3%", pitch: "+22Hz" },
+  // p1 = 小主角的座位。原来用 Xiaoxiao（和主持人同一个底嗓，只抬了音高），
+  // 孩子在场上听起来像"主持人在替他念稿"，一句话就把沉浸感戳破了。
+  // 换成少年音 Yunxia + 抬高音高，和主持人是两个完全不同的嗓音。
+  // （Web Speech 的 Xiaoshuang 儿童音色在这套接口上会被拒，实测 1007 直接关连接）
+  p1: { name: "zh-CN-YunxiaNeural", rate: "+6%", pitch: "+30Hz" },
   p2: { name: "zh-CN-YunxiNeural", rate: "+10%", pitch: "+14Hz" },
   p3: { name: "zh-CN-YunjianNeural", rate: "-2%", pitch: "-8Hz" },
   p4: { name: "zh-CN-YunyangNeural", rate: "-8%", pitch: "-16Hz" },

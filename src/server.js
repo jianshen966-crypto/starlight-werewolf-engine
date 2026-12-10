@@ -22,6 +22,8 @@ const MAX_PER_IP_HOUR = Number(env("WOLF_MAX_PER_IP_HOUR", "4")); // 单个来�
 const GAME_TTL_MS = 30 * 60 * 1000;
 // 等孩子做决定的最长时间。给足（小朋友会犹豫），但不能无限等
 const ASK_TIMEOUT_MS = Number(env("WOLF_ASK_TIMEOUT_MS", "180000"));
+// 小幽灵那一步只等 45 秒：他已经出局，不该让五个活人陪着一起等
+const GHOST_TIMEOUT_MS = Number(env("WOLF_GHOST_TIMEOUT_MS", "45000"));
 
 const keyReady = hasKey() && !looksPlaceholder(env("DEEPSEEK_API_KEY"));
 const mode = keyReady ? "model" : "mock";
@@ -41,7 +43,7 @@ const NARRATION = {
   winGood: "太棒啦！所有调皮小狼都被找出来了，森林好人阵营获得胜利！",
   winWolf: "调皮小狼赢得啦！没关系，我们再来一局，下次一定能抓到它们！",
   timeout: "我先帮你做了一个选择，下次要快一点哦。",
-  yourOut: "你去休息啦，别担心，还能看看大家接下来怎么说。",
+  yourOut: "你去休息啦，不过你变成了小幽灵，等轮到你的时候还能说一句话。",
 };
 const NARRATION_TEXTS = new Set(Object.values(NARRATION));
 
@@ -140,7 +142,10 @@ function askNarration(payload) {
         return `被小狼恶作剧的是 ${payload.victim}号 ${payload.victimName}。你要用解药救他吗？`;
       return "今晚没有人被恶作剧，你要用瞌睡药水吗？";
     case "speak":
-      return "轮到你发言啦！点下面的一张卡片，选一句话说说吧。";
+      // 小幽灵位：孩子出局后还能说一句话，这是他被淘汰后唯一还能影响局面的东西
+      return payload.ghost
+        ? "你现在是小幽灵啦，还能轻轻说一句话，大家都听得见，只是不能投票。"
+        : "轮到你发言啦！点下面的一张卡片，选一句话说说吧。";
     case "vote":
       return "讨论结束，请点一下你最怀疑的小伙伴，投出关键的一票！";
     default:
@@ -160,11 +165,15 @@ function makeAsker(g) {
       const full = nar ? { ...payload, say: nar, voice: "narrator" } : payload;
       if (g.pending && g.pending.resolve) g.pending.resolve(null);
 
+      // 小幽灵这一步不是关键决策，等不起三分钟 —— 孩子可能已经不盯屏幕了，
+      // 全场六个人等着一个已经出局的人说话，是最没价值的等待。
+      const waitMs = payload.ghost ? GHOST_TIMEOUT_MS : ASK_TIMEOUT_MS;
+
       // 关键：ask 必须进事件流。它可能比 SSE 连上还早（开局第一夜只要一秒），
       // 只 broadcast 不存档的话，客户端连上时这一步已经过去了，孩子会白白等到超时。
       // 注意字段顺序：full 里带着动作类型（wolfKill/seerCheck/speak/vote），
       // 必须放在展开之后覆盖成 "ask"，动作类型改放 kind，否则客户端判断不到这一步。
-      const askEv = { ...full, type: "ask", kind: payload.type, deadline: Date.now() + ASK_TIMEOUT_MS };
+      const askEv = { ...full, type: "ask", kind: payload.type, deadline: Date.now() + waitMs };
 
       const timer = setTimeout(() => {
         if (g.pending && g.pending.timer === timer) {
@@ -173,7 +182,7 @@ function makeAsker(g) {
           broadcast(g, { type: "ask_timeout", kind: payload.type });
           resolve(null);
         }
-      }, ASK_TIMEOUT_MS);
+      }, waitMs);
       g.pending = {
         payload: full,
         timer,
@@ -217,7 +226,12 @@ function narrationFor(ev) {
     case "dawn": {
       if (!ev.deaths || !ev.deaths.length) return { text: NARRATION.dawnSafe, voice: "narrator" };
       const names = ev.deaths.map((d) => `${d.id}号 ${d.name}`).join("、");
-      return { text: `天亮啦。昨晚 ${names} 中了瞌睡魔法，先去休息啦。`, voice: "narrator" };
+      return {
+        text: `天亮啦。昨晚 ${names} 中了瞌睡魔法，先去休息啦。${
+          ev.humanOut ? "你去休息了，不过你变成了小幽灵，还能说一句话，只是不能投票了。" : ""
+        }`,
+        voice: "narrator",
+      };
     }
     case "seer":
       if (!ev.human) return null;
@@ -247,7 +261,9 @@ function narrationFor(ev) {
     }
     case "out":
       return {
-        text: `${ev.id}号 ${ev.name} 被大家投票去休息了，他的身份是${ev.roleLabel}！`,
+        text: ev.human
+          ? `${ev.id}号 ${ev.name} 你去休息啦，不过你变成了小幽灵，还能说一句话，只是不能投票了。`
+          : `${ev.id}号 ${ev.name} 被大家投票去休息了，他的身份是${ev.roleLabel}！`,
         voice: "narrator",
       };
     case "result":

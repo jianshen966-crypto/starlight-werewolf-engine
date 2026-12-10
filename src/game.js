@@ -214,6 +214,9 @@ export async function playGame({
     let saved = false;
     let poisoned = null;
     if (witch) {
+      // 药水不设夜间门槛：第 1 夜就能用。
+      // 孩子局真正的难点是"敢不敢做决定"，不是"够不够格"，锁夜数只会让前两夜变成空转。
+      const victimP = players.find((p) => p.id === state.nightTarget) || null;
       let r = null;
       if (isHuman(witch)) {
         // 瞌睡药水的可选目标是"除自己以外的存活玩家"。这份名单必须随 ask 一起下发：
@@ -224,7 +227,7 @@ export async function playGame({
           day: d,
           id: witch.player.id,
           victim: state.nightTarget,
-          victimName: (players.find((p) => p.id === state.nightTarget) || {}).name || "",
+          victimName: victimP ? victimP.name : "",
           potions: { ...witch.priv.potions },
           candidates: seatList(poisonPool),
         });
@@ -232,11 +235,20 @@ export async function playGame({
         r = await witch.nightAction(state, "witch");
       }
       const act = String((r && r.action) || "none");
+      // 这一晚她真做了什么 —— prompt 侧"她可以照抄的事实"和闸门侧白名单共用这一份记录
+      const fact = {
+        day: d,
+        victimId: victimP ? victimP.id : null,
+        victimName: victimP ? victimP.name : "",
+        action: "none",
+        targetId: null,
+        targetName: "",
+      };
       if (act === "save" && witch.priv.potions.save && state.nightTarget) {
         witch.priv.potions.save = false;
         saved = true;
         state.witchSavedDay = d;
-        witch.refreshSystem();
+        fact.action = "save";
         log(`  [女巫] ${label(witch.player)} 使用解药救 ${state.nightTarget} 号`);
         emit({ type: "witch", day: d, id: witch.player.id, action: "save", targetId: state.nightTarget, human: isHuman(witch) });
       } else if (act === "poison" && witch.priv.potions.poison) {
@@ -244,14 +256,20 @@ export async function playGame({
         if (t) {
           witch.priv.potions.poison = false;
           poisoned = t.id;
-          witch.refreshSystem();
+          fact.action = "poison";
+          fact.targetId = t.id;
+          fact.targetName = t.name;
           log(`  [女巫] ${label(witch.player)} 使用瞌睡药水 → ${label(t)}`);
           emit({ type: "witch", day: d, id: witch.player.id, action: "poison", targetId: t.id, human: isHuman(witch) });
         }
-      } else {
+      }
+      if (fact.action === "none") {
         log(`  [女巫] ${label(witch.player)} 今晚不用药`);
         emit({ type: "witch", day: d, id: witch.player.id, action: "none", human: isHuman(witch) });
       }
+      witch.priv.witchLog = witch.priv.witchLog || [];
+      witch.priv.witchLog.push(fact);
+      witch.refreshSystem(); // 私有事实变了，system 尾部要跟着变，否则她念的还是旧剧本
     }
 
     // 结算
@@ -288,13 +306,24 @@ export async function playGame({
     // ====== 白天发言 ======
     log(`—— 第 ${d} 天 ——`);
     emit({ type: "phase", phase: "day", day: d });
-    for (const a of agents) {
-      if (!a.player.alive) continue;
+
+    // 发言顺序每天重新洗牌。原来是按座位号固定走，孩子永远第一个开口 ——
+    // AI 听到的第一句永远是「1 号说了话」，于是集火投孩子变成了结构性问题，
+    // 不是模型不会玩：它只是在按发言顺序做最省力的推断。洗牌后这条偏置就没了。
+    const speakers = shuffle(agents.filter((a) => a.player.alive));
+    // 小幽灵位：孩子出局后仍然能说一句，只是没有投票权。
+    // 出局即静音的话，孩子会立刻离开屏幕；留一个"还能说话"的位置，这局他才看得完。
+    const ghost = seat != null ? agents.find((a) => a.player.id === seat && !a.player.alive) : null;
+    if (ghost) speakers.push(ghost);
+    emit({ type: "order", day: d, order: speakers.map((a) => ({ id: a.player.id, name: a.player.name, ghost: a === ghost })) });
+
+    for (const a of speakers) {
+      const isGhost = a === ghost;
       const t0 = Date.now();
       let r;
       if (isHuman(a)) {
         const cards = humanCards(a, state);
-        const choice = await humanChoice({ type: "speak", day: d, id: a.player.id, cards });
+        const choice = await humanChoice({ type: "speak", day: d, id: a.player.id, cards, ghost: isGhost });
         const card = cards.find((c) => c.id === (choice && choice.cardId)) || null;
         const target =
           card && card.needsSeat && choice && choice.target
@@ -310,11 +339,12 @@ export async function playGame({
 
       // 提交闸门（第二道）：不管发言来自模型、规则替身还是孩子卡片，
       // 进入 publicLog / events 之前都要过一遍，违规只落安全句、不污染世界。
-      const submitted = gate({ type: "speak", day: d, speech: r.speech }, state, a);
+      const submitted = gate({ type: "speak", day: d, speech: r.speech, ghost: isGhost }, state, a);
       if (!submitted.ok) {
         r = {
           ...r,
-          speech: silenceLine(),
+          // fix 是一句真实且安全的话（比如女巫照实说出她救的那一号），比沉默保住了信息
+          speech: submitted.fix || silenceLine(),
           suspect: [],
           clear: [],
           fallback: r.fallback || `提交闸门(${submitted.code})，改安全句`,
@@ -324,13 +354,14 @@ export async function playGame({
       // 不可信文本净化：publicLog 会被塞进其他角色的 prompt，
       // 孩子/模型说的话不能伪造记录头、章节头或"主持人："说话人前缀。
       const safeSpeech = neutralize(r.speech);
-      state.publicLog.push({ id: a.player.id, name: a.player.name, speech: safeSpeech });
+      state.publicLog.push({ id: a.player.id, name: a.player.name, speech: safeSpeech, ghost: isGhost });
       state.events.push({
         type: "speak",
         id: a.player.id,
         name: a.player.name,
         role: a.role,
-        alive: true,
+        alive: !isGhost,
+        ghost: isGhost,
         speech: safeSpeech,
         // 说话那一刻已经出局的人（审计用：活人提到死人 = 状态错乱）
         deadAt: state.players.filter((p) => !p.alive).map((p) => ({ id: p.id, name: p.name })),
@@ -348,7 +379,7 @@ export async function playGame({
         }
       }
 
-      log(`  ${label(a.player)}（${roleOf(a.player)}）：「${safeSpeech}」${r.fallback ? "  ← 降级" : ""} ${ms}ms`);
+      log(`  ${label(a.player)}（${roleOf(a.player)}${isGhost ? "·小幽灵" : ""}）：「${safeSpeech}」${r.fallback ? "  ← 降级" : ""} ${ms}ms`);
       emit({
         type: "speech",
         day: d,
@@ -357,6 +388,7 @@ export async function playGame({
         role: seat == null ? a.role : undefined,
         roleLabel: seat == null || a.player.id === seat ? roleOf(a.player) : undefined,
         human: isHuman(a),
+        ghost: !!isGhost,
         speech: safeSpeech,
         suspect: r.suspect,
         ms,

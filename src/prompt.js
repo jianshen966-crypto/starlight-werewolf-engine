@@ -16,6 +16,7 @@ const RULES = `你在玩《星月森林狼人杀》，所有玩家都是森林�
 - 夜晚：小狼挑一个人恶作剧（那人去休息）；预言家能看出一个人是好是坏；女巫有一瓶解药、一瓶瞌睡药水。
 - 白天：大家依次说一句话，然后所有人投票，票最多的人去休息。
 - 已经去休息的人不在场上了，不能再被当成活人讨论或喊话。
+- 例外是小幽灵：小主角去休息以后还能轻轻说一句，大家听得见，但他没有投票权。说话人标着「小幽灵」的那句，就不能再当成普通发言来怀疑。
 - 狼全被投出去 → 好人赢；小狼数量不少于好人 → 小狼赢。
 
 【怎么判断谁可信】
@@ -35,13 +36,58 @@ const GOALS = {
 const ROLE_HINT = {
   狼人: "你是坏人，但白天必须装成好人。你可以把怀疑引向好人，但不要说得太用力，否则会被看出来。",
   预言家:
-    "你查验到的结果必须当众说出来，这是好人唯一的线索。说的时候要带上号码，比如「我查验过 3 号，他是调皮小狼」。如果查到的是小狼，一定要把「调皮小狼」四个字说清楚，只说「好人」帮不了大家。不要藏着，也不要说「我没什么发现」——你一沉默，好人就只能靠猜。",
-  女巫: "你知道昨晚谁被恶作剧了。如果昨晚你救了人，就把这件事说出来（比如「昨晚 2 号被盯上了，我救了他」）；如果没有，也可以先观察。",
+    "你查验到的结果必须当众说出来，这是好人唯一的线索。说的时候要带上号码，比如「我查验过 3 号，他是调皮小狼」。号码只能照抄【只有你知道的事】里列出来的那几条，没查过的号码一个字都不许说。如果查到的是小狼，一定要把「调皮小狼」四个字说清楚，只说「好人」帮不了大家。不要藏着，也不要说「我没什么发现」——你一沉默，好人就只能靠猜。",
+  女巫:
+    "你知道昨晚谁被恶作剧了，也知道自己用过哪瓶药。白天想说什么，就照抄【你夜里亲眼看到的事】里那一条，号码原样搬过来。上面没写到的号码一个字都不许编——编错一个号码，大家就会以为你在说谎，比什么都不说糟糕得多。没有把握的时候，说「我昨晚什么都没做」也比随便点一个人安全。",
   平民: "你没有任何特殊信息，只能靠别人说话的矛盾来判断。别乱认自己是预言家或女巫。",
 };
 
+/**
+ * 私有信息：每夜会变，必须走 user 侧动态区，不能进 system。
+ */
+export function privateBlock(agent) {
+  const { role, priv } = agent;
+  if (role === "狼人") {
+    const mates = priv.teammates.map((t) => `${t.id} 号「${t.name}」`).join("、");
+    return `【只有你知道的事】你的同伴是 ${mates}。你们是一伙的，白天要互相掩护。`;
+  }
+  if (role === "预言家") {
+    if (priv.checks.length) {
+      const list = priv.checks
+        .map((c) => `${c.id} 号「${c.name}」是${c.isWolf ? "调皮小狼" : "善良的好人"}`)
+        .join("；");
+      return `【只有你知道的事】你已经查验过：${list}。`;
+    }
+    return "【只有你知道的事】你还没有查验过任何人。";
+  }
+  if (role === "女巫") {
+    // 关键：这里必须写"她真的做过什么"，而不是只写"还剩几瓶药"。
+    // 只给药水数量的话，模型想说自己救过人时就没有可抄的号码，只能自己编一个 ——
+    // 这是实测里「女巫救了 3 号、嘴上说 5 号」这类穿帮的唯一来源。
+    const log = (priv.witchLog || []).map((e) => {
+      const victim = e.victimId ? `${e.victimId} 号「${e.victimName}」` : "没有人";
+      if (e.action === "save") return `- 第 ${e.day} 夜：被小狼恶作剧的是 ${victim}，你用了防瞌睡的解药救他。`;
+      if (e.action === "poison")
+        return `- 第 ${e.day} 夜：被小狼恶作剧的是 ${victim}，你用了瞌睡药水，让 ${e.targetId} 号「${e.targetName}」睡着了。`;
+      return `- 第 ${e.day} 夜：被小狼恶作剧的是 ${victim}，你没有用药。`;
+    });
+    const lines = [
+      `【只有你知道的事】解药还剩 ${priv.potions.save ? 1 : 0} 瓶，瞌睡药水还剩 ${priv.potions.poison ? 1 : 0} 瓶。`,
+    ];
+    if (log.length) {
+      lines.push(`【你夜里亲眼看到的事，号码只许照抄】\n${log.join("\n")}`);
+    } else {
+      lines.push("【你夜里亲眼看到的事】还没有。");
+    }
+    lines.push("这上面没出现的号码，你一个都不许说出口。");
+    return lines.join("\n");
+  }
+
+  return "【只有你知道的事】你没有任何特殊信息，大家都一样。";
+}
+
 export function systemPrompt(agent) {
-  const { player, role, priv } = agent;
+  const { player, role } = agent;
   const lines = [
     RULES,
     "",
@@ -51,25 +97,9 @@ export function systemPrompt(agent) {
     `【角色提示】${ROLE_HINT[role]}`,
   ];
 
-  if (role === "狼人") {
-    const mates = priv.teammates.map((t) => `${t.id} 号「${t.name}」`).join("、");
-    lines.push(`【只有你知道的事】你的同伴是 ${mates}。你们是一伙的，白天要互相掩护。`);
-  } else if (role === "预言家") {
-    if (priv.checks.length) {
-      const list = priv.checks
-        .map((c) => `${c.id} 号「${c.name}」是${c.isWolf ? "调皮小狼" : "善良的好人"}`)
-        .join("；");
-      lines.push(`【只有你知道的事】你已经查验过：${list}。`);
-    } else {
-      lines.push("【只有你知道的事】你还没有查验过任何人。");
-    }
-  } else if (role === "女巫") {
-    lines.push(
-      `【只有你知道的事】解药还剩 ${priv.potions.save ? 1 : 0} 瓶，瞌睡药水还剩 ${priv.potions.poison ? 1 : 0} 瓶。`
-    );
-  } else {
-    lines.push("【只有你知道的事】你没有任何特殊信息，大家都一样。");
-  }
+  // 私有信息每夜才变一次，放 system 尾部：前缀缓存能命中到这里，
+  // 比放 user 开头（一变就全丢）命中率高得多。真正的每轮增量才走 user。
+  lines.push(privateBlock(agent), "");
 
   lines.push(
     "",
@@ -79,17 +109,25 @@ export function systemPrompt(agent) {
     "女巫用药输出：{\"action\":\"save\"|\"poison\"|\"none\",\"target\":号码或null,\"reason\":\"一句话理由\"}"
   );
 
-  // 第一人称散文记忆 + 按名字记的印象（Arena 的 L1/L2）。
-  // 位置放在固定段之后：system 前缀逐字节不变，缓存命中不受影响。
-  if (agent.notebook) lines.push("", `【我记得的】${agent.notebook}`);
+  // 末尾锚点：身份和篇幅要求再说一次（Arena 的 ⑦），模型对结尾最敏感。
+  // 这一整段 system 是一局内逐字节固定的——记忆层走 delta，不进 system，
+  // 否则每写一条笔记就换一次 system，前缀缓存全废（P0-2 的关键）。
+  lines.push("", `记住：你是 ${player.id} 号「${player.name}」，${player.persona}。一次只说一句，不超过 30 个字。`);
+  return lines.join("\n");
+}
+
+/**
+ * 第一人称散文记忆 + 按名字记的印象（Arena 的 L1/L2）。
+ * 动态内容放 user，不进 system —— system 一局内逐字节固定，缓存才能命中。
+ */
+export function memoryBlock(agent) {
+  const parts = [];
+  if (agent.notebook) parts.push(`【我记得的】${agent.notebook}`);
   const imp = Object.entries(agent.impressions || {})
     .map(([name, text]) => `- ${name}：${text}`)
     .join("\n");
-  if (imp) lines.push("", "【我对大家的印象】\n" + imp);
-
-  // 末尾锚点：身份和篇幅要求再说一次（Arena 的 ⑦），模型对结尾最敏感。
-  lines.push("", `记住：你是 ${player.id} 号「${player.name}」，${player.persona}。一次只说一句，不超过 30 个字。`);
-  return lines.join("\n");
+  if (imp) parts.push("【我对大家的印象】\n" + imp);
+  return parts.join("\n");
 }
 
 function aliveLine(players) {
@@ -101,11 +139,11 @@ function historyLine(state) {
   if (!state.publicLog.length) return "（今天还没有人说话）";
   return state.publicLog
     .slice(-12)
-    .map((l) => `${l.id} 号「${l.name}」：「${neutralize(l.speech)}」`)
+    .map((l) => `${l.id} 号「${l.name}」${l.ghost ? "（小幽灵）" : ""}：「${neutralize(l.speech)}」`)
     .join("\n");
 }
 
-export function speakPrompt(agent, state) {
+export function speakPrompt(agent, state, delta = null) {
   const parts = [
     `第 ${state.day} 天白天。`,
     `场上还在的：${aliveLine(state.players)}。`,
@@ -123,7 +161,7 @@ export function speakPrompt(agent, state) {
   } else {
     parts.push("昨晚是平安夜，没有人去休息。");
   }
-  parts.push(`今天已经说过的话：\n${historyLine(state)}`);
+  parts.push(delta == null ? `今天已经说过的话：\n${historyLine(state)}` : `【新动态，比刚才多出来的】\n${delta}`);
   const gutPeers = state.players
     .filter((p) => p.alive && p.id !== agent.player.id)
     .map((p) => `${p.id} 号${Math.round(agent.suspicionOf(p.id))}`)
@@ -133,7 +171,7 @@ export function speakPrompt(agent, state) {
   return parts.join("\n");
 }
 
-export function votePrompt(agent, state) {
+export function votePrompt(agent, state, delta = null) {
   const candidates = state.players.filter((p) => p.alive && p.id !== agent.player.id);
   const gut = candidates
     .map((p) => ({ id: p.id, name: p.name, s: Math.round(agent.suspicionOf(p.id)) }))
@@ -144,7 +182,7 @@ export function votePrompt(agent, state) {
     `第 ${state.day} 天，投票时间。`,
     `你只能投这些人：${candidates.map((p) => `${p.id} 号「${p.name}」`).join("、")}。`,
     `你心里的怀疑度（0~100，越高越可疑）：${gut}。`,
-    `今天所有人说过的话：\n${historyLine(state)}`,
+    delta == null ? `今天所有人说过的话：\n${historyLine(state)}` : `【新动态，比上次决定时多出来的】\n${delta}`,
     `优先投你怀疑度最高的那个；如果你今天说过谁像小狼，就投他，别说得一套投得另一套。`,
     `只输出 json：{"vote":号码,"reason":"一句话理由"}`,
   ].join("\n");
@@ -229,14 +267,17 @@ export function humanCards(agent, state) {
 
   // 女巫：救过人就说出来，否则会被当成"平安夜没人做事"
   // 注意这里是"同一个 d"：白天阶段 state.day 仍是当夜编号，写 day-1 会让这张卡永不出现
-  if (role === "女巫" && state.witchSavedDay === state.day) {
-    cards.push({
-      id: "witch_save",
-      label: "昨晚是我救的人",
-      text: "昨晚有人被小狼盯上了，是我用解药救了他，所以才是平安夜。",
-      suspect: [],
-      clear: [],
-    });
+  if (role === "女巫") {
+    const savedTonight = (agent.priv.witchLog || []).find((e) => e.day === state.day && e.action === "save");
+    if (savedTonight) {
+      cards.push({
+        id: "witch_save",
+        label: `昨晚是我救了 ${savedTonight.victimId} 号`,
+        text: `昨晚被小狼盯上的是 ${savedTonight.victimId} 号${savedTonight.victimName}，我用解药救了他！`,
+        suspect: [],
+        clear: [savedTonight.victimId],
+      });
+    }
   }
 
   // 通用：表明立场
