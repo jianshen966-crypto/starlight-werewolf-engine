@@ -153,31 +153,29 @@ while (Date.now() - t0 < 260000 && steps < 400) {
   if (!s.dockOpen && !s.picks.length) { await sleep(700); continue; }
 
   if (s.dockOpen) {
-    // 发言坞 → 第一次走"用我自己的声音"分支
+    // 发言坞 → 第一次走"用我自己的声音"分支（麦克风现在是坞里第一个按钮，点完还要过一道试听确认）
     if (!micTested && /轮到你说啦/.test(s.title) && s.mic === true) {
-      const cardIdx = s.opts.findIndex((o) => !o.disabled);
-      if (cardIdx >= 0) {
-        await clickOpt(cardIdx);
-        await sleep(600);
-        const s2 = await snap();
-        const micIdx = s2.opts.findIndex((o) => /我自己说这句话/.test(o.text) && !o.disabled);
-        if (micIdx >= 0) {
-          await shot("mic-offer");
-          await clickOpt(micIdx);
-          await sleep(2200); // 假麦克风录 2 秒
-          const s3 = await snap();
-          const stopIdx = s3.opts.findIndex((o) => /我说完啦/.test(o.text));
-          if (stopIdx >= 0) await clickOpt(stopIdx);
-          await sleep(1500);
-          const s4 = await snap();
-          // clipForNextSpeech 会被下一句播放消费掉，事后看它容易误判成"没录到"；
-          // 只用只增不减的计数来判断这次到底录到没有。
-          log.push(`麦克风分支：录到 ${s4.micClips} 段声音（${s4.micBytes} 字节）`);
-          micTested = true;
-          continue;
-        }
-        log.push("麦克风按钮没出现（canUseMic=" + s.mic + "）");
+      const micIdx = s.opts.findIndex((o) => /我自己说这句话/.test(o.text) && !o.disabled);
+      if (micIdx >= 0) {
+        await shot("mic-offer");
+        await clickOpt(micIdx);
+        await sleep(1800); // 假麦克风录一小段
+        const s3 = await snap();
+        const stopIdx = s3.opts.findIndex((o) => /我说完啦/.test(o.text));
+        if (stopIdx >= 0) await clickOpt(stopIdx);
+        await sleep(1400);
+        const s4 = await snap();
+        const keepIdx = s4.opts.findIndex((o) => /就这样说/.test(o.text));
+        if (keepIdx >= 0) await clickOpt(keepIdx);
+        await sleep(1400);
+        const s5 = await snap();
+        // clipForNextSpeech 会被下一句播放消费掉，事后看它容易误判成"没录到"；
+        // 只用只增不减的计数来判断这次到底录到没有。
+        log.push(`麦克风分支：录到 ${s5.micClips} 段声音（${s5.micBytes} 字节）`);
+        micTested = true;
+        continue;
       }
+      log.push("麦克风按钮没出现（canUseMic=" + s.mic + "）");
     }
 
     const prim = s.opts.findIndex((o) => o.primary && !o.disabled);

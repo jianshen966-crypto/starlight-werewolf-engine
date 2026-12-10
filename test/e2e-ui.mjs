@@ -116,28 +116,56 @@ check("小幽灵坞标题", /小幽灵/.test(ghostDock.title), JSON.stringify(gh
 check("小幽灵坞有卡片", ghostDock.opts.length >= 2, ghostDock.opts.join(" / "));
 await shot("ghost");
 
-// ③ 普通发言 → 确认步 → 出现"我自己说这句话"
-await ev(`void showAsk({ kind: "speak", ghost: false, cards: [{ id: "good", label: "我是好人" }] }); true`);
+// ③ 普通发言：麦克风必须是坞里第一个按钮（不能再藏在"先选一句台词"后面）
+await ev(`void showAsk({ kind: "speak", ghost: false, cards: [{ id: "good", label: "我是好人" }, { id: "wait", label: "先听听大家" }] }); true`);
 await sleep(300);
-await ev(`document.querySelectorAll('#dock-body .opt')[0].click(); true`);
+const speakDock = await ev(`({
+  sub: document.getElementById('dock-sub').textContent,
+  opts: [...document.querySelectorAll('#dock-body .opt')].map((b) => ({ t: b.textContent.trim(), hero: b.classList.contains('hero') }))
+})`);
+check("发言坞第一个按钮是麦克风", speakDock.opts.length > 0 && /我自己说这句话/.test(speakDock.opts[0].t), JSON.stringify(speakDock.opts));
+check("麦克风是主入口样式", speakDock.opts[0] && speakDock.opts[0].hero === true, JSON.stringify(speakDock.opts[0]));
+await shot("speak-hero");
+
+// ③b 选一句台词 → 确认步里也要有"用自己的声音说"
+await ev(`document.querySelectorAll('#dock-body .opt')[1].click(); true`);
 await sleep(300);
 const confirmDock = await ev(`({
   sub: document.getElementById('dock-sub').textContent,
   opts: [...document.querySelectorAll('#dock-body .opt')].map((b) => b.textContent.trim())
 })`);
-check("确认步出现麦克风按钮", confirmDock.opts.some((t) => /我自己说这句话/.test(t)), confirmDock.opts.join(" / "));
+check("确认步出现麦克风按钮", confirmDock.opts.some((t) => /用我的声音说|我自己说这句话/.test(t)), confirmDock.opts.join(" / "));
 await shot("confirm");
 
-// ④ 录音 → 提交 → 播放队列真的用了孩子的声音
+// ④ 从主入口录音 → 回听确认 → 提交 → 播放队列真的用了孩子的声音
 await ev(`window.__clips = 0; const _p = window.playClip; window.playClip = (u) => { window.__clips++; return _p(u); }; true`);
-const micIdx = await ev(`[...document.querySelectorAll('#dock-body .opt')].findIndex((b) => /我自己说这句话/.test(b.textContent))`);
-await ev(`document.querySelectorAll('#dock-body .opt')[${micIdx}].click(); true`);
-await sleep(2000);
+// 重新弹一次发言坞，直接点第一个按钮（.opt.mic 主入口），不先选台词
+await ev(`void showAsk({ kind: "speak", ghost: false, cards: [{ id: "good", label: "我是好人" }, { id: "wait", label: "先听听大家" }] }); true`);
+await sleep(300);
+await ev(`document.querySelector('#dock-body .opt.mic').click(); true`);
+await sleep(700);
+const recState = await ev(`({
+  title: document.getElementById('dock-title').textContent,
+  opts: [...document.querySelectorAll('#dock-body .opt')].map((b) => b.textContent.trim()),
+  live: !!document.querySelector('#dock-body .opt.rec-live')
+})`);
+check("录制中显示「正在听你说」", recState.live === true && /正在听/.test(recState.title), JSON.stringify(recState.opts));
+await shot("recording");
+
 const stopIdx = await ev(`[...document.querySelectorAll('#dock-body .opt')].findIndex((b) => /我说完啦/.test(b.textContent))`);
 if (stopIdx >= 0) await ev(`document.querySelectorAll('#dock-body .opt')[${stopIdx}].click(); true`);
-await sleep(300);
-const afterRec = await ev(`({ clip: !!clipForNextSpeech, size: clipForNextSpeech ? 1 : 0 })`);
-check("录到孩子的声音", afterRec.clip === true, JSON.stringify(afterRec));
+await sleep(900);
+const confirmClipState = await ev(`({
+  title: document.getElementById('dock-title').textContent,
+  opts: [...document.querySelectorAll('#dock-body .opt')].map((b) => b.textContent.trim())
+})`);
+check("录完会先让他回听", /听听|没录到/.test(confirmClipState.title), JSON.stringify(confirmClipState));
+
+const keepIdx = await ev(`[...document.querySelectorAll('#dock-body .opt')].findIndex((b) => /就这样说/.test(b.textContent))`);
+if (keepIdx >= 0) await ev(`document.querySelectorAll('#dock-body .opt')[${keepIdx}].click(); true`);
+await sleep(400);
+const afterRec = await ev(`({ clip: !!clipForNextSpeech, bytes: window.__micBytes || 0 })`);
+check("录到孩子的声音（确认后保留）", afterRec.clip === true, JSON.stringify(afterRec));
 
 await ev(`enqueue({ kind: "say", text: "我的台词", seat: 1, clip: clipForNextSpeech }); clipForNextSpeech = null; true`);
 await sleep(2500);

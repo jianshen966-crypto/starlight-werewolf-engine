@@ -77,7 +77,7 @@ const nowIso = () => new Date().toISOString();
 const rid = () => Math.random().toString(36).slice(2, 10);
 const INSTANCE = { id: rid(), pid: process.pid, bootAt: nowIso() };
 // 版本号：改前端/服务端时顺手改一下，用来判断"孩子那台设备拿到的是不是新页面"
-const BUILD = env("WOLF_BUILD", "2026-12-10.16");
+const BUILD = env("WOLF_BUILD", "2026-12-10.17");
 
 function prune() {
   const cutoff = Date.now() - GAME_TTL_MS;

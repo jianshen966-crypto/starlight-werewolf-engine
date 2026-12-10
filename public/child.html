@@ -109,7 +109,27 @@
   .opt.mic{background:linear-gradient(180deg,rgba(126,231,255,.16),rgba(126,231,255,.07));
     border-color:rgba(126,231,255,.5);color:#dff6ff}
   .opt.mic .ico{font-size:1.25em}
+  /* 主入口：轮到他说话时，第一个按钮就是这个 —— 以前它藏在"先选一句台词"的两级菜单后面，
+     家长根本没找到过，反馈才会是"自己说话的功能还是没有" */
+  .opt.mic.hero{justify-content:center;padding:19px 16px;margin:0 0 14px;
+    font-size:clamp(15px,2.15vmin,19px);font-weight:700;letter-spacing:.02em;
+    background:linear-gradient(180deg,rgba(126,231,255,.26),rgba(78,196,232,.12));
+    border-color:rgba(126,231,255,.75);
+    box-shadow:0 10px 26px rgba(78,196,232,.22),inset 0 0 0 1px rgba(255,255,255,.07);
+    animation:micBreath 2.4s ease-in-out infinite}
+  .opt.mic.hero .ico{font-size:1.5em;animation:micWave 1.6s ease-in-out infinite}
+  @keyframes micBreath{0%,100%{box-shadow:0 10px 26px rgba(78,196,232,.2),inset 0 0 0 1px rgba(255,255,255,.07)}
+    50%{box-shadow:0 10px 34px rgba(126,231,255,.45),inset 0 0 0 1px rgba(255,255,255,.14)}}
+  @keyframes micWave{0%,100%{transform:scale(1)}50%{transform:scale(1.12)}}
+  /* 录制中：红点呼吸，孩子一眼知道"现在在听" */
+  .opt.rec-live{justify-content:center;background:rgba(255,86,86,.13);border-color:rgba(255,120,120,.45);
+    color:#ffd9d9;cursor:default}
+  .opt.rec-live .ico{animation:recDot 1s steps(2,end) infinite}
+  @keyframes recDot{0%{opacity:1}50%{opacity:.25}}
   .opt:disabled{opacity:.38;cursor:not-allowed}
+  @media (prefers-reduced-motion:reduce){
+    .opt.mic.hero,.opt.mic.hero .ico,.opt.rec-live .ico{animation:none}
+  }
 
   /* ---------- 遮罩屏 ---------- */
   .screen{position:fixed;inset:0;z-index:60;display:flex;align-items:center;justify-content:center;
@@ -299,7 +319,7 @@ const dockTitle = $("dock-title"), dockSub = $("dock-sub"), dockBody = $("dock-b
 const narration = $("narration"), phasePill = $("phase-pill");
 
 let GID = null;
-const PAGE_V = "2026-12-10.16"; // 改页面时同步改一下；控制台里能看到孩子这台设备拿到的是哪一版
+const PAGE_V = "2026-12-10.17"; // 改页面时同步改一下；控制台里能看到孩子这台设备拿到的是哪一版
 console.log("[星月森林] 页面版本", PAGE_V);
 let MY_SEAT = 1;
 let MY_ROLE = null;
@@ -319,6 +339,23 @@ function unlockAudio() {
     player.src = SILENT;
     player.play().catch(() => {});
   } catch (e) {}
+  // 顺手把 AudioContext 也在手势里创建/唤醒：老 iPad 兜底录音用的就是它，
+  // 等到 await 之后再 new，iOS 会认为不在手势里，Context 一直 suspended，录出来是静音。
+  ensureAudioCtx();
+}
+
+/** 全局复用一个 AudioContext：它必须在用户手势里建，建好就一直用 */
+let sharedCtx = null;
+function ensureAudioCtx() {
+  if (!HAS_AUDIO_CTX) return null;
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!sharedCtx) {
+    try { sharedCtx = new Ctx(); } catch (e) { return null; }
+  }
+  if (sharedCtx.state === "suspended") {
+    try { sharedCtx.resume(); } catch (e) {}
+  }
+  return sharedCtx;
 }
 
 function playUrl(url) {
@@ -370,7 +407,6 @@ async function playSpeech(text, voice, seatId) {
 let micStream = null;
 let clipForNextSpeech = null;
 let clipAt = 0;
-const clipPlayer = new Audio();
 const HAS_GUM = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
 const HAS_RECORDER = !!window.MediaRecorder;
 // 老 iPad（iPadOS 13 及更早）没有 MediaRecorder，但有音频上下文。
@@ -407,10 +443,14 @@ async function recordByRecorder(maxMs) {
 /** 方案 B：AudioContext 采 PCM，手写 44 字节 WAV 头（老 iPad 兜底）→ { stop, done } */
 async function recordByAudioContext(maxMs) {
   const stream = await openMic();
-  const Ctx = window.AudioContext || window.webkitAudioContext;
-  const ctx = new Ctx();
+  const ctx = ensureAudioCtx();
+  if (!ctx) throw new Error("no-audio-ctx");
   const src = ctx.createMediaStreamSource(stream);
   const node = ctx.createScriptProcessor(4096, 1, 1);
+  // 别把麦克风直接接到 destination：那是"边录边外放"，音箱会啸叫。
+  // 中间串一个 0 增益的节点，只为满足"必须连到某个输出才回调"的实现差异。
+  const sink = ctx.createGain();
+  sink.gain.value = 0;
   const chunks = [];
   let frames = 0;
   const cap = Math.floor((ctx.sampleRate * maxMs) / 1000);
@@ -421,17 +461,17 @@ async function recordByAudioContext(maxMs) {
     frames += d.length;
   };
   src.connect(node);
-  node.connect(ctx.destination); // 某些实现不接 destination 就不回调
+  node.connect(sink);
+  sink.connect(ctx.destination);
   let closed = false;
   let resolveDone;
   const done = new Promise((r) => { resolveDone = r; });
   const close = () => {
     if (closed) return;
     closed = true;
-    try { node.onaudioprocess = null; node.disconnect(); src.disconnect(); } catch (e) {}
-    const rate = ctx.sampleRate;
-    try { ctx.close(); } catch (e) {}
-    resolveDone(new Blob([toWav(chunks, rate)], { type: "audio/wav" }));
+    try { node.onaudioprocess = null; node.disconnect(); sink.disconnect(); src.disconnect(); } catch (e) {}
+    // 不 close ctx：它是全局复用的，关了下次就录不了（老 iPad 上不会自己重建）
+    resolveDone(new Blob([toWav(chunks, ctx.sampleRate)], { type: "audio/wav" }));
   };
   setTimeout(close, maxMs);
   return { stop: close, done };
@@ -459,60 +499,139 @@ function toWav(chunks, sampleRate) {
   return buf;
 }
 
+// 播孩子刚录的那一段。这里必须复用上面那个已在用户手势里 unlockAudio 过的 player ——
+// 早先另建了一个 `new Audio()`，iOS 上从来没在手势里解锁过，play() 直接被拒：
+// 录音其实成功了，但孩子什么都听不到，表现就是"自己说话的功能没实现"。
 function playClip(url) {
   return new Promise((resolve) => {
     let done = false;
     const fin = () => { if (!done) { done = true; resolve(); } };
-    clipPlayer.onended = fin;
-    clipPlayer.onerror = fin;
-    clipPlayer.src = url;
-    clipPlayer.play().catch(fin);
-    setTimeout(fin, 12000);
+    player.onended = fin;
+    player.onerror = fin;
+    player.src = url;
+    player.play().catch(fin);
+    setTimeout(fin, 15000);
   });
 }
 
-/** 录音按钮：录完把音频存给"下一句自己说的话"，然后照常提交 */
-function micButton(toBody, done) {
+/** 录音按钮：录完先让他自己听一遍，确认是"我的声音"再提交 */
+function micButton(toBody, done, opts = {}) {
+  const hero = !!opts.hero;
   const btn = document.createElement("button");
-  btn.className = "opt mic";
-  btn.innerHTML = `<span class="ico">🎤</span><span>我自己说这句话</span>`;
-  btn.onclick = async () => {
-    btn.disabled = true;
-    dockTitle.textContent = "对着话筒说一遍";
-    dockSub.textContent = "说完点「我说完啦」，大家就能听见你的声音。";
-    dockBody.innerHTML = "";
-    let handle = null;
-    try {
-      handle = HAS_RECORDER ? await recordByRecorder(6000) : await recordByAudioContext(6000);
-    } catch (e) {
-      // 拿不到麦克风：不装死，明确告诉孩子，然后照常把这句话说出去
-      dockTitle.textContent = "这次用兔子的声音说";
-      dockSub.textContent =
-        e && e.name === "NotAllowedError"
-          ? "麦克风被关掉了。想自己说的话，去浏览器设置里允许麦克风，再试一次。"
-          : "这台设备现在不能录音。没关系，我用小兔子的声音帮你把这句话说出来。";
-      setTimeout(() => done(toBody()), 2400);
-      return;
-    }
-    addOpt({ text: "🔴 正在听你说…（最多 6 秒）", icon: "🎙", disabled: true, onClick: () => {} });
-    addOpt({ text: "我说完啦", icon: "✅", cls: "primary", onClick: () => handle.stop() });
-    const recorded = await handle.done;
-    if (recorded && recorded.size > 1200) {
-      if (clipForNextSpeech) URL.revokeObjectURL(clipForNextSpeech);
-      clipForNextSpeech = URL.createObjectURL(recorded);
-      clipAt = Date.now();
-      // 调试/自动化用：clipForNextSpeech 会被下一次播放消费掉，事后看不到，
-      // 所以另记一个只增不减的计数，测试才能判断"这次到底录到没有"。
-      window.__micClips = (window.__micClips || 0) + 1;
-      window.__micBytes = Math.max(window.__micBytes || 0, recorded.size);
-    }
-    done(toBody());
-  };
+  btn.className = `opt mic${hero ? " hero" : ""}`;
+  btn.innerHTML = `<span class="ico">🎤</span><span>${hero ? "我自己说这句话" : "用我的声音说"}</span>`;
+  btn.onclick = () => startRecording(toBody, done);
   return btn;
+}
+
+const REC_MS = 7000; // 一句话的长度够用了；再长孩子会一直等着
+
+/** 点下去就直接开录：不再要求"先选一句台词，再进二级菜单找麦克风" */
+async function startRecording(toBody, done) {
+  // 关键：用户手势里先把播放通道解锁。录完要回放，iOS 只认手势里解锁过的元素。
+  unlockAudio();
+  dockTitle.textContent = "准备听你说啦";
+  dockSub.textContent = "如果弹出提示，点「允许」使用麦克风。";
+  dockBody.innerHTML = "";
+  if (!HAS_GUM) {
+    // 连 getUserMedia 都没有（极老的 WebView）：别装死，说明白然后照常说
+    micFail(toBody, done, "no-getusermedia");
+    return;
+  }
+  let handle = null;
+  try {
+    handle = HAS_RECORDER ? await recordByRecorder(REC_MS) : await recordByAudioContext(REC_MS);
+  } catch (e) {
+    micFail(toBody, done, (e && e.name) || "error");
+    return;
+  }
+  showRecording(toBody, done, handle);
+}
+
+function micFail(toBody, done, name) {
+  dockTitle.textContent = "这次用兔子的声音说";
+  dockSub.textContent =
+    name === "NotAllowedError" || name === "SecurityError"
+      ? "麦克风被关掉了。想自己说的话，去浏览器设置里允许麦克风，再试一次。"
+      : "这台设备现在不能录音。没关系，我用小兔子的声音帮你把这句话说出来。";
+  dockBody.innerHTML = "";
+  addOpt({ text: "好，让它替我说", icon: "▶️", cls: "primary wide", onClick: () => done(toBody()) });
+  setTimeout(() => done(toBody()), 3200); // 孩子不点，也别卡住整局
+}
+
+function showRecording(toBody, done, handle) {
+  dockTitle.textContent = "🎙 我正在听你说";
+  dockSub.textContent = "想说什么就说什么，说完点下面那个大按钮。";
+  dockBody.innerHTML = "";
+  const live = addOpt({ text: "正在录音…", icon: "🔴", disabled: true, onClick: () => {} });
+  live.classList.add("rec-live");
+  const label = live.lastElementChild;
+  addOpt({ text: "我说完啦", icon: "✅", cls: "primary wide", onClick: () => handle.stop() });
+
+  const t0 = Date.now();
+  const tick = setInterval(() => {
+    const left = Math.max(0, REC_MS - (Date.now() - t0)) / 1000;
+    label.textContent = `正在录音… 还剩 ${left.toFixed(1)} 秒`;
+  }, 100);
+
+  handle.done.then((recorded) => {
+    clearInterval(tick);
+    confirmClip(toBody, done, recorded);
+  });
+}
+
+function confirmClip(toBody, done, recorded) {
+  const ok = recorded && recorded.size > 1200;
+  const url = ok ? URL.createObjectURL(recorded) : null;
+  dockTitle.textContent = ok ? "听听是不是你的声音" : "好像没录到声音";
+  dockSub.textContent = ok
+    ? "可以先听一遍；满意就点「就这样说」，不满意可以再说一次。"
+    : "再试一次，靠近一点、大声一点。也可以让它用兔子的声音替你说。";
+  dockBody.innerHTML = "";
+
+  if (url) {
+    addOpt({ text: "先听一遍", icon: "🔊", onClick: () => playClip(url) });
+    addOpt({
+      text: "就这样说", icon: "✅", cls: "primary wide",
+      onClick: () => {
+        if (clipForNextSpeech) URL.revokeObjectURL(clipForNextSpeech);
+        clipForNextSpeech = url;
+        clipAt = Date.now();
+        // 调试/自动化用：clipForNextSpeech 会被下一次播放消费掉，事后看不到，
+        // 所以另记一个只增不减的计数，测试才能判断"这次到底录到没有"。
+        window.__micClips = (window.__micClips || 0) + 1;
+        window.__micBytes = Math.max(window.__micBytes || 0, recorded.size);
+        done(toBody());
+      },
+    });
+  }
+  addOpt({
+    text: url ? "再说一次" : "让我再试一次",
+    icon: "🔁",
+    onClick: () => {
+      if (url) URL.revokeObjectURL(url);
+      startRecording(toBody, done);
+    },
+  });
+  if (!url) {
+    addOpt({ text: "用兔子的声音替我说", icon: "▶️", onClick: () => done(toBody()) });
+  }
 }
 
 function canUseMic() {
   return !muted; // 设备支持与否不再决定"要不要显示"，只决定点下去之后能不能录
+}
+
+/**
+ * 孩子直接开录（不选台词）时，服务端仍然需要一张"牌"来决定 AI 听到什么、怀疑谁。
+ * 这里固定回落到最通用的「我是好人」：声音是孩子自己的，内容是最中性的一句。
+ * 故意不自动挑预言家/女巫的信息牌 —— 孩子说的是别的话，替他说一句假查验更糟。
+ */
+function defaultSpeakCard(p) {
+  const cards = p.cards || [];
+  if (cards.some((c) => c.id === "good")) return "good";
+  const flat = cards.find((c) => !c.needsSeat);
+  return flat ? flat.id : "good";
 }
 
 const queue = [];
@@ -827,11 +946,18 @@ function showAsk(p) {
         ghost ? "小幽灵，说一句吧" : "轮到你说啦",
         ghost
           ? "你已经去休息了，但还能说一句话，大家都听得见 —— 只是不能投票。"
-          : "点一句你想说的话。选「我怀疑」之后再点你怀疑的小伙伴。"
+          : "想自己说就点上面的🎤；想听兔子替你说，就在下面选一句。"
       );
+      // 麦克风放第一位、点一下直接开录。之前它只在"先选一句台词"之后才出现，
+      // 等于藏起来了 —— 孩子和家长都没找到过，功能自然等于没有。
+      if (canUseMic()) {
+        dockBody.appendChild(
+          micButton(() => ({ type: "speak", cardId: defaultSpeakCard(p) }), done, { hero: true })
+        );
+      }
       const pickCard = (card) => {
         if (!card.needsSeat) {
-          // 先给一个确认步骤：孩子会误触，而且这一步是他"自己开口"的入口
+          // 先给一个确认步骤：孩子会误触，而且这一步是他"自己开口"的另一个入口
           dockBody.innerHTML = "";
           dockSub.textContent = "就说这句吗？也可以用自己的声音说一遍。";
           addOpt({
@@ -985,8 +1111,12 @@ function handle(ev) {
     case "speech": {
       // 轮到孩子自己那一句时，如果刚才录了音，就播他自己的声音，而不是合成音
       let clip = null;
-      if (ev.human && clipForNextSpeech && Date.now() - clipAt < 90000) {
-        clip = clipForNextSpeech;
+      if (ev.human && clipForNextSpeech) {
+        if (Date.now() - clipAt < 180000) {
+          clip = clipForNextSpeech;
+        } else {
+          URL.revokeObjectURL(clipForNextSpeech); // 过期片段别一直占内存
+        }
         clipForNextSpeech = null;
       }
       enqueue({ kind: "say", text: ev.say || ev.speech, voice: ev.voice || `p${ev.id}`, seat: ev.id, clip });
