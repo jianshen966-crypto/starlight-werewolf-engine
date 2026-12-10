@@ -87,12 +87,13 @@ export async function chatJSON({ system, user, temperature = CONFIG.temperature,
     try {
       const data = await once(body, 25000);
       const u = data.usage || {};
-      stats.ok += 1;
       stats.prompt += u.prompt_tokens || 0;
       stats.completion += u.completion_tokens || 0;
       stats.cacheHit += u.prompt_cache_hit_tokens || 0;
       const parsed = pickJSON(data.choices?.[0]?.message?.content);
       if (!parsed) throw new Error("返回内容不是合法 JSON");
+      // 只在解析成功后计一次成功：重试成功时不能重复累加（否则 ok 会大于 calls）
+      stats.ok += 1;
       return parsed;
     } catch (e) {
       lastErr = e;

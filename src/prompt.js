@@ -1,5 +1,6 @@
 // Prompt 组装：固定前缀（利于命中缓存）+ 动态局面。信息隔离在这里强制实施。
 import { PLAYERS, ROLE_LABEL } from "./config.js";
+import { neutralize } from "./sanitize.js";
 
 const RULES = `你在玩《星月森林狼人杀》，所有玩家都是森林里的小动物。这是给 5~9 岁小朋友玩的游戏。
 
@@ -67,11 +68,22 @@ export function systemPrompt(agent) {
 
   lines.push(
     "",
-    '发言时输出：{"speech":"一句话","suspect":[你怀疑的号码],"clear":[你相信的号码],"reason":"你心里的判断，不给别人看"}',
+    '发言时输出：{"speech":"一句话","suspect":[你怀疑的号码],"clear":[你相信的号码],"reason":"你心里的判断，不给别人看","note":"用一句散文记下你此刻注意到的事，像写给自己看的小日记；只写说话风格和前后矛盾，不写身份","impression":{"name":"场上某个人的名字","text":"一句话印象，只写他说话的样子，不写身份"}}',
     "投票时输出：{\"vote\":号码,\"reason\":\"一句话理由\"}",
     "夜间行动输出：{\"target\":号码,\"reason\":\"一句话理由\"}",
     "女巫用药输出：{\"action\":\"save\"|\"poison\"|\"none\",\"target\":号码或null,\"reason\":\"一句话理由\"}"
   );
+
+  // 第一人称散文记忆 + 按名字记的印象（Arena 的 L1/L2）。
+  // 位置放在固定段之后：system 前缀逐字节不变，缓存命中不受影响。
+  if (agent.notebook) lines.push("", `【我记得的】${agent.notebook}`);
+  const imp = Object.entries(agent.impressions || {})
+    .map(([name, text]) => `- ${name}：${text}`)
+    .join("\n");
+  if (imp) lines.push("", "【我对大家的印象】\n" + imp);
+
+  // 末尾锚点：身份和篇幅要求再说一次（Arena 的 ⑦），模型对结尾最敏感。
+  lines.push("", `记住：你是 ${player.id} 号「${player.name}」，${player.persona}。一次只说一句，不超过 30 个字。`);
   return lines.join("\n");
 }
 
@@ -84,7 +96,7 @@ function historyLine(state) {
   if (!state.publicLog.length) return "（今天还没有人说话）";
   return state.publicLog
     .slice(-12)
-    .map((l) => `${l.id} 号「${l.name}」：「${l.speech}」`)
+    .map((l) => `${l.id} 号「${l.name}」：「${neutralize(l.speech)}」`)
     .join("\n");
 }
 

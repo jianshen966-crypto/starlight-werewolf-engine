@@ -383,7 +383,8 @@ function showAsk(p) {
           ? `${p.mateName || "同伴"} 想选 ${p.mateHint} 号，你也可以换一个 —— 点一下小伙伴吧。`
           : "点一下你想选的小伙伴，选好后会出现确认按钮。"
       );
-      seatPicker((p.candidates || []).map((c) => c.id), (id) => `就 ${id} 号了`, (id) => ({ type: kind, target: id }), done);
+      seatPicker((p.candidates || []).map((c) => c.id), (id) => `就 ${id} 号了`, (id) => ({ type: kind, target: id }), done,
+        () => ({ type: kind, skip: true }));
       return;
     }
 
@@ -406,7 +407,8 @@ function showAsk(p) {
             dockTitle.textContent = "让谁睡着？";
             dockSub.textContent = "点一下你想选的小伙伴。";
             const ids = (p.candidates || []).map((c) => c.id).filter((id) => id !== p.victim);
-            seatPicker(ids, (id) => `就让 ${id} 号睡着`, (id) => ({ type: "witch", action: "poison", target: id }), done);
+            seatPicker(ids, (id) => `就让 ${id} 号睡着`, (id) => ({ type: "witch", action: "poison", target: id }), done,
+              () => ({ type: "witch", action: "none" }));
           },
         });
       }
@@ -429,7 +431,8 @@ function showAsk(p) {
               (card.seats || []).map((s) => s.id),
               (id) => `就说 ${id} 号`,
               (id) => ({ type: "speak", cardId: card.id, target: id }),
-              done
+              done,
+              () => ({ type: "speak", cardId: card.id })
             );
           },
         });
@@ -439,7 +442,8 @@ function showAsk(p) {
 
     if (kind === "vote") {
       openDock("投出你的一票", "点一下你最怀疑的小伙伴，票最多的人要去休息。");
-      seatPicker((p.candidates || []).map((c) => c.id), (id) => `就投 ${id} 号`, (id) => ({ type: "vote", vote: id }), done);
+      seatPicker((p.candidates || []).map((c) => c.id), (id) => `就投 ${id} 号`, (id) => ({ type: "vote", vote: id }), done,
+        () => ({ type: "vote", skip: true }));
       return;
     }
 
@@ -452,13 +456,21 @@ function showAsk(p) {
  * 选座位：点中之后再冒出确认按钮。
  * 一开始就摆个灰按钮的话，孩子会一直去戳那个灰的，不知道要先去点座位。
  */
-function seatPicker(ids, label, toBody, done) {
+/**
+ * 选座位：点中之后再冒出确认按钮。
+ * 一开始就摆个灰按钮的话，孩子会一直去戳那个灰的，不知道要先去点座位。
+ * onEmpty 是安全阀：候选为空时（预言家查完了人、药水没有可下手的对象），
+ * 必须给一个能点的出口，否则屏幕会停在一个点不动的提示上，孩子只能干等三分钟。
+ */
+function seatPicker(ids, label, toBody, done, onEmpty) {
   clearPicks();
   const slot = document.createElement("div");
   dockBody.prepend(slot);
+  let armed = 0;
   ids.forEach((id) => {
     const el = $(`seat-${id}`);
     if (!el) return;
+    armed += 1;
     el.classList.add("pick");
     el.onclick = () => {
       clearPicks();
@@ -476,6 +488,15 @@ function seatPicker(ids, label, toBody, done) {
       dockSub.textContent = "选好了就点下面这个按钮。";
     };
   });
+
+  if (!armed) {
+    dockSub.textContent = "这次没有可以选的小伙伴。";
+    const skip = document.createElement("button");
+    skip.className = "opt";
+    skip.innerHTML = `<span class="ico">⏭️</span><span>那就跳过这一步</span>`;
+    skip.onclick = () => done(onEmpty ? onEmpty() : { type: "skip" });
+    slot.appendChild(skip);
+  }
 }
 
 

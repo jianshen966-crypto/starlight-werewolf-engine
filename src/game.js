@@ -6,9 +6,10 @@
 //                              超时/断线就由 AI 替他兜底，流程绝不卡住。
 import { PLAYERS, ROLES, ROLE_LABEL } from "./config.js";
 import { Agent } from "./agent.js";
-import { checkWinner, majority, tally, audit, detectClaim } from "./judge.js";
+import { checkWinner, majority, tally, audit, detectClaim, gate, silenceLine } from "./judge.js";
 import { humanCards, resolveHumanSpeech } from "./prompt.js";
 import { stats } from "./llm.js";
+import { neutralize } from "./sanitize.js";
 
 /**
  * 社会机制：处理「自报预言家 + 指认」。
@@ -121,6 +122,7 @@ export async function playGame({
   log("");
 
   let winner = null;
+  let seerVotedOut = false; // 验收指标：预言家是不是被好人自己投出去的
   for (let d = 1; d <= maxDays && !winner; d += 1) {
     state.day = d;
     state.nightTarget = null;
@@ -201,6 +203,9 @@ export async function playGame({
     if (witch) {
       let r = null;
       if (isHuman(witch)) {
+        // 瞌睡药水的可选目标是"除自己以外的存活玩家"。这份名单必须随 ask 一起下发：
+        // 前端只认得 candidates，漏传就等于给出一张空菜单，孩子点完药水后无从下手。
+        const poisonPool = players.filter((p) => p.alive && p.id !== witch.player.id);
         r = await humanChoice({
           type: "witch",
           day: d,
@@ -208,6 +213,7 @@ export async function playGame({
           victim: state.nightTarget,
           victimName: (players.find((p) => p.id === state.nightTarget) || {}).name || "",
           potions: { ...witch.priv.potions },
+          candidates: seatList(poisonPool),
         });
       } else {
         r = await witch.nightAction(state, "witch");
@@ -221,7 +227,7 @@ export async function playGame({
         log(`  [女巫] ${label(witch.player)} 使用解药救 ${state.nightTarget} 号`);
         emit({ type: "witch", day: d, id: witch.player.id, action: "save", targetId: state.nightTarget, human: isHuman(witch) });
       } else if (act === "poison" && witch.priv.potions.poison) {
-        const t = players.find((p) => p.id === Number(r.target) && p.alive);
+        const t = players.find((p) => p.id === Number(r.target) && p.alive && p.id !== witch.player.id);
         if (t) {
           witch.priv.potions.poison = false;
           poisoned = t.id;
@@ -289,14 +295,30 @@ export async function playGame({
       const ms = Date.now() - t0;
       state.rounds.push({ id: a.player.id, ms });
 
-      state.publicLog.push({ id: a.player.id, name: a.player.name, speech: r.speech });
+      // 提交闸门（第二道）：不管发言来自模型、规则替身还是孩子卡片，
+      // 进入 publicLog / events 之前都要过一遍，违规只落安全句、不污染世界。
+      const submitted = gate({ type: "speak", day: d, speech: r.speech }, state, a);
+      if (!submitted.ok) {
+        r = {
+          ...r,
+          speech: silenceLine(),
+          suspect: [],
+          clear: [],
+          fallback: r.fallback || `提交闸门(${submitted.code})，改安全句`,
+        };
+      }
+
+      // 不可信文本净化：publicLog 会被塞进其他角色的 prompt，
+      // 孩子/模型说的话不能伪造记录头、章节头或"主持人："说话人前缀。
+      const safeSpeech = neutralize(r.speech);
+      state.publicLog.push({ id: a.player.id, name: a.player.name, speech: safeSpeech });
       state.events.push({
         type: "speak",
         id: a.player.id,
         name: a.player.name,
         role: a.role,
         alive: true,
-        speech: r.speech,
+        speech: safeSpeech,
         // 说话那一刻已经出局的人（审计用：活人提到死人 = 状态错乱）
         deadAt: state.players.filter((p) => !p.alive).map((p) => ({ id: p.id, name: p.name })),
       });
@@ -313,7 +335,7 @@ export async function playGame({
         }
       }
 
-      log(`  ${label(a.player)}（${roleOf(a.player)}）：「${r.speech}」${r.fallback ? "  ← 降级" : ""} ${ms}ms`);
+      log(`  ${label(a.player)}（${roleOf(a.player)}）：「${safeSpeech}」${r.fallback ? "  ← 降级" : ""} ${ms}ms`);
       emit({
         type: "speech",
         day: d,
@@ -322,7 +344,7 @@ export async function playGame({
         role: seat == null ? a.role : undefined,
         roleLabel: seat == null || a.player.id === seat ? roleOf(a.player) : undefined,
         human: isHuman(a),
-        speech: r.speech,
+        speech: safeSpeech,
         suspect: r.suspect,
         ms,
         fallback: !!r.fallback,
@@ -348,7 +370,16 @@ export async function playGame({
         return { voter: a.player.id, role: a.role, mateIds: a.mateIds, target: r.vote, reason: r.reason };
       })
     );
-    votes.forEach((v) => state.events.push({ type: "vote", ...v }));
+    for (const v of votes) {
+      const voter = agents.find((x) => x.player.id === v.voter);
+      const legal = state.players.filter((p) => p.alive && p.id !== v.voter).map((p) => p.id);
+      const submitted = gate({ type: "vote", day: d, target: v.target, legal }, state, voter);
+      if (!submitted.ok) {
+        v.target = voter.voteTarget(state);
+        v.fallback = `提交闸门(${submitted.code})，改投合法目标`;
+      }
+      state.events.push({ type: "vote", ...v });
+    }
 
     let result = tally(votes);
     let outId = result.top;
@@ -397,6 +428,7 @@ export async function playGame({
       const out = players.find((p) => p.id === outId);
       if (out && out.alive) {
         out.alive = false;
+        if (out.role === "预言家") seerVotedOut = true;
         log(`  出局：${label(out)}（${roleOf(out)}）`);
         emit({ type: "out", day: d, id: out.id, name: out.name, role: out.role, roleLabel: roleOf(out), human: out.id === seat });
       }
@@ -421,6 +453,8 @@ export async function playGame({
     players,
     audit: auditResult,
     rounds: state.rounds,
+    seerVotedOut,
+    memoryWrites: agents.reduce((n, a) => n + a.memoryWrites, 0),
     state,
   };
 }

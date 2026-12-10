@@ -2,6 +2,7 @@
 // 命令行入口：让 6 个角色自己打几局，看模型会不会穿帮
 import "./env.node.js"; // 必须是第一行：先把 .env 灌进注册表
 import { playGame } from "./game.js";
+import { gateStats } from "./judge.js";
 import { hasKey, stats, costCNY } from "./llm.js";
 import { CONFIG } from "./config.js";
 import { env, envInfo, maskKey, looksPlaceholder } from "./env.js";
@@ -73,9 +74,14 @@ allWarnings.slice(0, 10).forEach((e) => console.log(`   · ${e}`));
 const seerSpeaks = results.reduce((n, r) => n + (r.audit.metrics?.seerSpeaks || 0), 0);
 const seerClaimed = results.reduce((n, r) => n + (r.audit.metrics?.seerClaimed || 0), 0);
 const deadMentions = results.reduce((n, r) => n + (r.audit.metrics?.deadMentions || 0), 0);
+console.log(`记忆写入      ${results.reduce((n, r) => n + (r.memoryWrites || 0), 0)} 条（第一人称笔记）`);
+console.log(`预言家被投    ${results.filter((r) => r.seerVotedOut).length}/${games} 局（验收目标 ≤1/5）`);
 console.log(`预言家报验    ${seerClaimed}/${seerSpeaks} 次白天发言提到查验结果`);
 console.log(`提到已出局    ${deadMentions} 次`);
 console.log("");
+console.log(`提交闸门      检查 ${gateStats.checked} 次 · 拦截 ${gateStats.rejected} 次`);
+const gateCodes = Object.entries(gateStats.byCode).map(([k, v]) => `${k}×${v}`).join("  ");
+if (gateCodes) console.log(`  拦截原因      ${gateCodes}`);
 console.log(`模型调用      ${stats.calls} 次（成功 ${stats.ok} / 失败降级 ${stats.failed}）`);
 console.log(`Token         输入 ${stats.prompt}（缓存命中 ${stats.cacheHit}）· 输出 ${stats.completion}`);
 console.log(`成本          ¥${cost.cny.toFixed(4)} / ${games} 局${peak ? "（高峰价）" : "（低谷价）"}`);

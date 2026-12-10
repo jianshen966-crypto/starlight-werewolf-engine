@@ -2,6 +2,7 @@
 import { chatJSON } from "./llm.js";
 import { systemPrompt, speakPrompt, votePrompt, nightPrompt } from "./prompt.js";
 import { mockDecision } from "./mock.js";
+import { gate, silenceLine } from "./judge.js";
 
 export class Agent {
   constructor(player, role, priv) {
@@ -9,6 +10,9 @@ export class Agent {
     this.role = role;
     this.priv = priv;
     this.belief = {}; // id → 0~100 怀疑度
+    this.notebook = ""; // L1/L2：第一人称散文记忆，本局可写
+    this.impressions = {}; // 名字 → 一句话风格印象（只写风格，绝不写身份）
+    this.memoryWrites = 0; // 诊断：成功写入几次
     this.system = systemPrompt(this);
     this.failures = 0;
     this.mockUsed = 0;
@@ -70,6 +74,38 @@ export class Agent {
     }
   }
 
+  /**
+   * 合并模型交上来的「记忆增量」。两道硬约束：
+   * ① 印象按名字记、只写说话风格，绝不写身份（身份每局重发，写进去会污染判断）；
+   * ② 只收场上还活着的、别人名字，长度封顶。模型写什么都不能直接进 prompt。
+   */
+  remember(raw, state) {
+    const NOTE_BAN = /我的(?:同伴|队友|同伙)|我们(?:两只)?(?:狼|小狼)|我是(?:一只)?(?:小狼|狼人|预言家|女巫)|\bA\.?I\b|人工智能|大模型|语言模型|提示词|系统设定/i;
+    const IMP_BAN = /狼|好人|预言家|女巫|身份|查验|查验过|阵营|狼队/;
+    let changed = false;
+
+    if (typeof raw?.note === "string") {
+      const note = raw.note.trim().replace(/\s+/g, " ").slice(0, 50);
+      if (note && !NOTE_BAN.test(note)) {
+        this.notebook = [note, this.notebook].filter(Boolean).join(" ").slice(0, 160);
+        this.memoryWrites += 1;
+        changed = true;
+      }
+    }
+
+    const imp = raw?.impression;
+    if (imp && typeof imp === "object") {
+      const name = String(imp.name ?? "").trim();
+      const known = state.players.some((p) => p.name === name && p.id !== this.player.id);
+      const text = String(imp.text ?? "").trim().replace(/\s+/g, " ").slice(0, 30);
+      if (known && text && !IMP_BAN.test(text) && this.impressions[name] !== text) {
+        this.impressions[name] = text;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
   async _ask(user, kind, state) {
     try {
       const data = await chatJSON({ system: this.system, user });
@@ -83,26 +119,86 @@ export class Agent {
 
   async speak(state) {
     const raw = await this._ask(speakPrompt(this, state), "speak", state);
-    return {
+    // 观察独立于发言：哪怕这句话被闸门拒了，印象仍然有效；有更新才重建 system
+    if (this.remember(raw, state)) this.refreshSystem();
+    const action = {
+      type: "speak",
+      day: state.day,
       speech: String(raw.speech ?? "").trim().slice(0, 60),
       suspect: Array.isArray(raw.suspect) ? raw.suspect : [],
       clear: Array.isArray(raw.clear) ? raw.clear : [],
       reason: raw.reason ?? "",
-      fallback: raw._fallback || null,
+    };
+    let fallback = raw._fallback || null;
+    let gated = null;
+
+    // 提交闸门：违规不进入世界。重出一次用规则替身（不再问模型同一道题，
+    // 否则同样的措辞会原样再来一遍）；替身仍违规就改成安全沉默句。
+    const first = gate(action, state, this);
+    if (!first.ok) {
+      gated = first.code;
+      const mock = mockDecision(this, "speak", state);
+      const redo = { ...action, speech: String(mock.speech ?? "").trim() };
+      const second = gate(redo, state, this);
+      if (second.ok) {
+        action.speech = redo.speech;
+        action.suspect = mock.suspect || [];
+        action.clear = [];
+        fallback = fallback || `闸门拦截(${first.code})，已用规则替身重出`;
+        gated = `${first.code}→重出`;
+      } else {
+        action.speech = silenceLine();
+        action.suspect = [];
+        action.clear = [];
+        fallback = fallback || `闸门拦截(${first.code}/${second.code})，改安全沉默句`;
+        gated = `${first.code}→${second.code}→沉默`;
+      }
+    }
+
+    return {
+      speech: action.speech,
+      suspect: action.suspect,
+      clear: action.clear,
+      reason: action.reason,
+      fallback,
+      gated,
     };
   }
 
   async vote(state) {
     const raw = await this._ask(votePrompt(this, state), "vote", state);
-    let v = Number(raw.vote);
     const legal = state.players.filter((p) => p.alive && p.id !== this.player.id).map((p) => p.id);
-    if (!legal.includes(v)) v = this.voteTarget(state);
-    return { vote: v, reason: raw.reason ?? "", fallback: raw._fallback || null };
+    const action = { type: "vote", day: state.day, target: Number(raw.vote), legal };
+    let fallback = raw._fallback || null;
+    let gated = null;
+
+    const first = gate(action, state, this);
+    if (!first.ok) {
+      gated = first.code;
+      const mock = mockDecision(this, "vote", state);
+      const redo = { ...action, target: Number(mock.vote) };
+      const second = gate(redo, state, this);
+      action.target = second.ok ? redo.target : (legal[0] ?? null);
+      fallback = fallback || `闸门拦截(${first.code})，已改投合法目标`;
+      gated = second.ok ? `${first.code}→重出` : `${first.code}→兜底`;
+    }
+
+    return { vote: action.target, reason: raw.reason ?? "", fallback, gated };
   }
 
   async nightAction(state, kind) {
     const raw = await this._ask(nightPrompt(this, state, kind), kind, state);
-    return { ...raw, fallback: raw._fallback || null };
+    const action = { type: "night", day: state.day, kind, target: Number(raw.target) };
+    const result = gate(action, state, this);
+    if (!result.ok) {
+      const mock = mockDecision(this, kind, state);
+      return {
+        ...mock,
+        fallback: raw._fallback || `闸门拦截(${result.code})，用规则替身`,
+        gated: result.code,
+      };
+    }
+    return { ...raw, fallback: raw._fallback || null, gated: null };
   }
 
   refreshSystem() {

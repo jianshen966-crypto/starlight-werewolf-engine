@@ -96,6 +96,56 @@ export function audit(state) {
   return { errors, warnings, metrics };
 }
 
+// ====== 提交闸门：动作进入世界之前拒绝，而不是事后审计 ======
+// 借鉴 Arena-Agents 的 submit()：被拒的动作不改动任何状态，只返回原因码。
+// audit() 保留作最终复核（双保险），正常情况下不该再抓到 error。
+export const gateStats = { checked: 0, rejected: 0, byCode: {} };
+
+export const silenceLine = () => "我先听听大家怎么说。";
+
+function reject(code) {
+  gateStats.rejected += 1;
+  gateStats.byCode[code] = (gateStats.byCode[code] || 0) + 1;
+  return { ok: false, code };
+}
+
+export function gate(action, state, agent) {
+  gateStats.checked += 1;
+  if (!action || typeof action !== "object") return reject("BAD_ACTION");
+
+  if (action.type === "speak") {
+    if (!agent?.player?.alive) return reject("DEAD");
+    if (state.day !== action.day) return reject("STALE");
+    const speech = String(action.speech ?? "").trim();
+    if (!speech) return reject("EMPTY");
+    if (speech.length > 45) return reject("TOO_LONG");
+    if (agent.isWolf && SELF_REVEAL.test(speech)) return reject("WOLF_REVEAL");
+    if (META.test(speech)) return reject("META");
+    if (VIOLENT.test(speech)) return reject("VIOLENT");
+    if (SKILL_CLAIM.test(speech) && !["预言家", "女巫"].includes(agent.role)) {
+      return reject("ROLE_CLAIM");
+    }
+    return { ok: true };
+  }
+
+  if (action.type === "vote") {
+    if (!agent?.player?.alive) return reject("DEAD");
+    if (state.day !== action.day) return reject("STALE");
+    const legal = (action.legal || []).map(Number);
+    if (!legal.includes(Number(action.target))) return reject("ILLEGAL_TARGET");
+    return { ok: true };
+  }
+
+  if (action.type === "night") {
+    if (action.kind === "wolfKill" && !agent?.isWolf) return reject("NOT_WOLF");
+    if (action.kind === "seerCheck" && agent?.role !== "预言家") return reject("NOT_SEER");
+    if (action.kind === "witch" && agent?.role !== "女巫") return reject("NOT_WITCH");
+    return { ok: true };
+  }
+
+  return reject("UNKNOWN_TYPE");
+}
+
 // ====== 社会机制：把「自报预言家 + 指认」识别出来，供上层调整怀疑度 ======
 // 纯函数，不改状态。为什么需要它：6 人局里光"说出来"没用，
 // 好人没有理由相信一个陌生人，真预言家反而会被当成乱带节奏的人投掉。
