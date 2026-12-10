@@ -939,13 +939,9 @@ function handle(ev) {
       break;
 
     case "abandoned":
-      // 这一局被判死了（页面关太久 / 没人看）：不要停在半局，直接把孩子送回开局页
-      closeDock();
-      phasePill.textContent = "这一局收起来啦";
-      $("start-screen").hidden = false;
-      $("start-btn").disabled = false;
-      $("start-status").textContent = "";
-      enqueue({ kind: "say", text: "这一局先收起来啦，我们重新开一局吧。", voice: "narrator" });
+      // 这一局被判死了（关页太久 / 没人看 / 被新的一局接管）：不要停在半局，
+      // 直接把孩子送回开局页 —— 点开始就能重开，不用刷新页面。
+      backToStart("这一局先收起来啦，我们重新开一局吧。");
       break;
 
     case "act_ack":
@@ -1040,9 +1036,16 @@ function connect() {
 
 $("start-btn").onclick = start;
 // 关页/刷新时告诉服务端"我走了"：否则那一局会在后台继续用 AI 兜底演下去，
-// 而"同时只跑一局"的锁一直不放 —— 下次点开始就只会看到"台上一局还没演完"。
+// 而"同时只跑一局"的锁一直不放 —— 下次点开始就只会看到"另一个页面还开着这一局"。
 // sendBeacon 是唯一能在页面卸载时可靠送达的方式（fetch 会被浏览器取消）。
+// 注意顺序：先发信标、再关 ES —— 反过来的话，服务端可能先把连接判成"没人看"。
 window.addEventListener("pagehide", () => {
+  sendLeave();
+});
+window.addEventListener("beforeunload", () => {
+  sendLeave(); // 老 iOS 上偶发没有 pagehide，补一条（服务端幂等，重复发没关系）
+});
+function sendLeave() {
   if (!GID) return;
   const url = `/api/game/${GID}/leave`;
   try {
@@ -1052,7 +1055,48 @@ window.addEventListener("pagehide", () => {
       fetch(url, { method: "POST", keepalive: true, headers: { "Content-Type": "application/json" }, body: "{}" });
     }
   } catch (e) {}
+}
+
+// 心跳：每 8 秒敲一次。iPad 息屏 / 切后台 / 进程被系统杀掉时，pagehide 往往不会触发，
+// 只剩下"心跳停了"这一个事实。服务端 30 秒收不到心跳就判死，锁立刻放开。
+// 页面不在前台时不敲 —— 后台计时器本来就会被系统限流，敲了也是假的活着。
+const PING_MS = 8000;
+setInterval(() => {
+  if (!GID || document.hidden) return;
+  fetch(`/api/game/${GID}/ping`, { method: "POST", keepalive: true }).catch(() => {});
+}, PING_MS);
+
+// 回到前台：先问一句这局还在不在。不在（被挂起超时收走了）就别让孩子对着半局发呆，
+// 直接回开局页 —— 这也是"随时重开"的另一半：重开不需要刷新页面。
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden || !GID) return;
+  fetch(`/api/game/${GID}`)
+    .then((r) => (r.ok ? r.json() : null))
+    .then((d) => {
+      if (!d) {
+        backToStart("刚才那一局收起来啦，我们再开一局吧。");
+      } else if (d.status !== "running" && d.status !== "done") {
+        backToStart("刚才那一局收起来啦，我们再开一局吧。");
+      } else if (d.status === "running" && (!es || es.readyState === 2)) {
+        connect(); // 连接断了但局还活着：接回去，别自己重开一局把新局顶掉
+      }
+    })
+    .catch(() => {});
 });
+
+function backToStart(text) {
+  if (es) es.close();
+  es = null;
+  closeDock();
+  queue.length = 0;
+  GID = null;
+  phasePill.textContent = "准备开始";
+  document.body.classList.remove("night");
+  $("start-screen").hidden = false;
+  $("start-btn").disabled = false;
+  $("start-status").textContent = "";
+  enqueue({ kind: "say", text, voice: "narrator" });
+}
 $("again-btn").onclick = () => {
   $("end-screen").hidden = true;
   if (es) es.close();

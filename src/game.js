@@ -61,13 +61,19 @@ function shuffle(arr) {
  * 女巫"，那样牌型会变成 2 狼 + 2 女巫，胜负计算全歪。删一张同名牌才能保持
  * 原始牌型（2 狼 + 1 预 + 1 巫 + 2 民）不变。
  */
-export function dealRoles(count, humanSeat) {
+export function dealRoles(count, humanSeat, avoidRole = null) {
   const pool = shuffle(ROLES).slice(0, count);
   const idx = humanSeat == null ? -1 : Number(humanSeat) - 1;
   if (idx < 0 || idx >= count) return pool; // 观战模式 / 座位越界：保持纯随机
   // 按"身份种类"等概率，不按牌的张数：牌堆里有两张小狼，若按张数抽，
   // 孩子一半的对局都在撒谎。三种身份各 1/3 对 5~9 岁更合适。
-  const specials = [...new Set(pool.filter((r) => r !== "平民"))];
+  let specials = [...new Set(pool.filter((r) => r !== "平民"))];
+  // 上一局刚拿过的身份这次先不给他（两个候选轮流）——连开三局都是小狼，
+  // 孩子会以为"这游戏就是这么玩的"。只剩一种时照旧发，不牺牲"必有身份"。
+  if (avoidRole) {
+    const rest = specials.filter((r) => r !== avoidRole);
+    if (rest.length) specials = rest;
+  }
   if (!specials.length) return pool;
   const pick = specials[Math.floor(Math.random() * specials.length)];
   const rest = [...pool];
@@ -100,6 +106,8 @@ export async function playGame({
   // 没有这条，一局失去客户端的游戏会继续用 AI 兜底演下去（每一步还等 180 秒超时），
   // 而那把"同时只跑一局"的锁一直不放 —— 下一个人点开始只会看到"台上一局还没演完"。
   isAborted = null,
+  // 上一局孩子拿到的身份：这一局先不重复（发牌用，见 dealRoles）
+  avoidRole = null,
 } = {}) {
   const log = (...a) => {
     if (!quiet) console.log(...a);
@@ -133,7 +141,7 @@ export async function playGame({
   };
 
   // 洗牌发牌（孩子模式的座位一定会拿到特殊身份，见 dealRoles）
-  const roles = dealRoles(PLAYERS.length, seat);
+  const roles = dealRoles(PLAYERS.length, seat, avoidRole);
   const players = PLAYERS.map((p, i) => ({ ...p, role: roles[i], alive: true }));
   const state = {
     day: 0,

@@ -28,14 +28,21 @@ const GHOST_TIMEOUT_MS = Number(env("WOLF_GHOST_TIMEOUT_MS", "45000"));
 // ---- 僵尸局回收 ----
 // 全局只有一把"同时只跑一局"的锁。页面关掉、iPad 息屏、或者干脆是上一轮遗留的对局，
 // 都会让这局继续用 AI 兜底演下去（每一步还等满 180 秒超时），锁一直不放 ——
-// 下一个人点开始就只会看到"台上一局还没演完"。所以必须主动判死：
-//   1. 没有任何 SSE 观众超过 60 秒 —— 客户端不在了，这局没有意义；
-//   2. 页面发过 leave 信标（关页/刷新）并过了 3 秒宽限期；
-//   3. 单局硬上限 20 分钟 —— 正常一局 2~4 分钟，跑这么久一定是出了问题。
-const NO_VIEWER_MS = Number(env("WOLF_NO_VIEWER_MS", "60000"));
-const LEAVE_GRACE_MS = Number(env("WOLF_LEAVE_GRACE_MS", "3000"));
+// 下一个人点开始就只会看到"台上一局还没演完"。
+//
+// 孩子这一端的要求是"关掉就停、随时能重开"，所以判定分四层，从快到慢：
+//   1. 关页信标（sendBeacon）到达 —— 立刻判死。这是"关掉即停止"的主路径；
+//   2. 心跳断 30 秒 —— 页面被系统挂起 / 断网 / 直接杀进程，信标没发出来；
+//   3. 没有 SSE 观众 30 秒 —— 副判据，兜住心跳也没跑起来的极端情况；
+//   4. 单局硬上限 20 分钟 —— 正常一局 2~4 分钟，跑这么久一定有别的毛病。
+// 另外 /api/play 遇到"没人看着的旧局"会当场接管（见 TAKEOVER_AFTER_MS），
+// 不等巡检 —— 孩子关掉再点开始时，永远不该看到"还没演完"。
+const NO_VIEWER_MS = Number(env("WOLF_NO_VIEWER_MS", "30000"));
+const LEAVE_GRACE_MS = Number(env("WOLF_LEAVE_GRACE_MS", "0"));
+const PING_MISS_MS = Number(env("WOLF_PING_MISS_MS", "45000"));
+const TAKEOVER_AFTER_MS = Number(env("WOLF_TAKEOVER_AFTER_MS", "4000"));
 const HARD_LIMIT_MS = Number(env("WOLF_GAME_HARD_LIMIT_MS", "1200000"));
-const REAP_INTERVAL_MS = Number(env("WOLF_REAP_INTERVAL_MS", "5000"));
+const REAP_INTERVAL_MS = Number(env("WOLF_REAP_INTERVAL_MS", "2000"));
 
 const keyReady = hasKey() && !looksPlaceholder(env("DEEPSEEK_API_KEY"));
 const mode = keyReady ? "model" : "mock";
@@ -64,6 +71,7 @@ const games = new Map();
 const hourStamps = []; // 全局开局时间戳
 const ipStamps = new Map(); // ip → 时间戳数组
 let runningId = null;
+let lastHumanRole = null; // 孩子上一局的身份，用来避免连续两局同一个身份
 
 const nowIso = () => new Date().toISOString();
 const rid = () => Math.random().toString(36).slice(2, 10);
@@ -89,9 +97,25 @@ function prune() {
 function whyStale(g, now = Date.now()) {
   if (!g) return "missing";
   if (now - g.createdAt > HARD_LIMIT_MS) return "hard-limit";
-  if (g.leaveAt && now - g.leaveAt > LEAVE_GRACE_MS) return "client-left";
+  // 关页信标优先：这是唯一"孩子真的走了"的明确信号，宽限期默认 0 → 立刻停
+  if (g.leaveAt && now - g.leaveAt >= LEAVE_GRACE_MS) return "client-left";
+  // 心跳断了：页面被挂起、断网、或者进程直接被系统杀掉（信标来不及发）。
+  // 只在"收到过心跳"之后才用这条 —— 页面若连第一次心跳都没跑起来（脚本崩了），
+  // 交给下面的 no-viewer 兜底，别用一条从未被验证过的时钟去判生死。
+  if (g.kind === "human" && g.lastPingAt && now - g.lastPingAt > PING_MISS_MS) return "no-ping";
   if (!g.listeners.size && g.silentSince && now - g.silentSince > NO_VIEWER_MS) return "no-viewer";
   return null;
+}
+
+/**
+ * 能不能被新的一局当场接管？
+ * 判据是"没人在看"，而不是"过了多久"：孩子关掉页面再点开始，中间可能只隔两秒。
+ * 但刚开局的 4 秒内不接管 —— 客户端连 SSE 需要几百毫秒，双击开始不能把自己掐死。
+ */
+function canTakeOver(g, now = Date.now()) {
+  if (!g || g.aborted) return false;
+  if (g.listeners.size) return false; // 还有活的观众，多半是另一个页面在玩
+  return now - g.createdAt > TAKEOVER_AFTER_MS;
 }
 
 /**
@@ -346,14 +370,15 @@ async function startGame(req, res, { human = false, seat = 1 } = {}) {
     const g = games.get(runningId);
     // 先看这局是不是已经判死了（客户端早就不在）；是就先回收再照常开新局，
     // 不能让孩子对着"台上一局还没演完"干等一个已经没人在看的对局。
-    const why = whyStale(g);
-    if (why) abortGame(g, why);
+    // 就算没判死、只是"没人看"，也当场接管：关掉再点开始应该立刻能玩。
+    if (g && whyStale(g)) abortGame(g, whyStale(g));
+    else if (canTakeOver(g)) abortGame(g, "takeover");
   }
   if (runningId) {
     const g = games.get(runningId);
     send(res, 429, {
       error: "busy",
-      message: "台上一局还没演完，稍等一下再开。",
+      message: "另一个页面还开着这一局，先把那个页面关掉，再点开始。",
       runningId,
       phase: g ? g.phase : "unknown",
     });
@@ -380,8 +405,9 @@ async function startGame(req, res, { human = false, seat = 1 } = {}) {
     startedAt: nowIso(),
     events: [],
     listeners: new Set(),
-    silentSince: Date.now(), // 开局即计时：60 秒内没有 SSE 连上来，说明客户端根本没接住这局
+    silentSince: Date.now(), // 开局即计时：30 秒内没有 SSE 连上来，说明客户端根本没接住这局
     leaveAt: null, // 页面发过 leave 信标（关页/刷新）的时刻
+    lastPingAt: null, // 页面心跳；断了就是页面被挂起/被杀（信标发不出来的那种关页）
     aborted: false,
     pending: null,
     spoken: new Set(),
@@ -401,10 +427,16 @@ async function startGame(req, res, { human = false, seat = 1 } = {}) {
       const out = await playGame({
         quiet: true,
         humanSeat: g.seat,
+        avoidRole: g.kind === "human" ? lastHumanRole : null,
         askHuman: human ? makeAsker(g) : null,
         isAborted: () => g.aborted,
         onEvent: (ev) => {
           if (ev.type === "phase") g.phase = `${ev.phase}-${ev.day}`;
+          // 记住孩子这一局拿到了什么：下一局发牌时先避开它（连开三局小狼会很闷）
+          if (ev.type === "deal" && g.kind === "human") {
+            const me = (ev.players || []).find((p) => p.id === g.seat);
+            if (me && me.role) lastHumanRole = me.role;
+          }
           // 台词一产生就先合成，等前端来取时已经在缓存里，听感上几乎无等待
           if (ev.type === "speech" && ev.speech) {
             ev.say = ev.speech;
@@ -578,14 +610,32 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // 页面关掉/刷新时发来的信标（navigator.sendBeacon）。收到就判死，
-  // 不必等 60 秒"没观众"——孩子关页之后，那一局只会在后台空烧 token。
+  // 页面活着就每 8 秒敲一次；断了 30 秒说明页面已被挂起/杀掉。
+  // 为什么需要它：iPad 息屏或切后台时，SSE 的长连接有可能"看着还在"（TCP 没报错），
+  // 服务端只靠连接数判断不出人已经走了，于是那局继续烧着 token 演下去。
+  const ping = p.match(/^\/api\/game\/([\w]+)\/ping$/);
+  if (ping && req.method === "POST") {
+    const g = games.get(ping[1]);
+    if (g && !g.aborted) {
+      g.lastPingAt = Date.now();
+      g.silentSince = null;
+    }
+    return send(res, 200, { ok: true });
+  }
+
+  // 页面关掉/刷新时发来的信标（navigator.sendBeacon）。这是"关掉即停止"的主路径：
+  // 收到就立刻判死，不等心跳超时、也不等 30 秒"没观众"。
+  // 孩子关页之后，那一局只会在后台空烧 token，锁还占着 —— 必须当场停。
   const leave = p.match(/^\/api\/game\/([\w]+)\/leave$/);
   if (leave && req.method === "POST") {
     const g = games.get(leave[1]);
     if (g && g.status === "running") {
       g.leaveAt = g.leaveAt || Date.now();
-      if (!g.listeners.size) g.silentSince = g.silentSince || Date.now();
+      if (!g.listeners.size) {
+        g.silentSince = g.silentSince || Date.now();
+        abortGame(g, "client-left");
+      }
+      // 还有别的观众（同一局开了第二个页面）就不杀，交给宽限期 + 心跳判
     }
     return send(res, 200, { ok: true });
   }
@@ -629,7 +679,7 @@ const server = http.createServer(async (req, res) => {
     req.on("close", () => {
       clearInterval(beat);
       g.listeners.delete(res);
-      // 最后一个观众走了，开始计时；60 秒内没人回来就判死
+      // 最后一个观众走了，开始计时；30 秒内没人回来就判死
       if (!g.listeners.size) g.silentSince = Date.now();
     });
     return;
@@ -646,9 +696,9 @@ server.listen(PORT, "0.0.0.0", () => {
   console.log(`  限流：全局 ${MAX_PER_HOUR} 局/小时 · 单设备 ${MAX_PER_IP_HOUR} 局/小时 · 同时只跑 1 局`);
   console.log(`  等待：孩子每步最多 ${Math.round(ASK_TIMEOUT_MS / 1000)} 秒，超时由 AI 兜底`);
   console.log(
-    `  回收：没人在看 ${Math.round(NO_VIEWER_MS / 1000)} 秒 / 关页 ${Math.round(LEAVE_GRACE_MS / 1000)} 秒 / 单局上限 ${Math.round(
+    `  回收：关页即刻 / 心跳断 ${Math.round(PING_MISS_MS / 1000)} 秒 / 没观众 ${Math.round(NO_VIEWER_MS / 1000)} 秒 / 单局上限 ${Math.round(
       HARD_LIMIT_MS / 60000
-    )} 分钟（僵尸局自动放开开局锁）`
+    )} 分钟（关页即停，随时可重开）`
   );
   console.log(`  实例：${INSTANCE.id} · pid ${INSTANCE.pid}`);
 });
