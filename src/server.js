@@ -76,6 +76,8 @@ let lastHumanRole = null; // 孩子上一局的身份，用来避免连续两局
 const nowIso = () => new Date().toISOString();
 const rid = () => Math.random().toString(36).slice(2, 10);
 const INSTANCE = { id: rid(), pid: process.pid, bootAt: nowIso() };
+// 版本号：改前端/服务端时顺手改一下，用来判断"孩子那台设备拿到的是不是新页面"
+const BUILD = env("WOLF_BUILD", "2026-12-10.16");
 
 function prune() {
   const cutoff = Date.now() - GAME_TTL_MS;
@@ -520,7 +522,15 @@ function serveStatic(req, res, urlPath) {
         : ext === ".png"
         ? "image/png"
         : "application/octet-stream";
-    res.writeHead(200, { "Content-Type": type, "Cache-Control": "no-cache" });
+    // 页面必须每次回源：no-cache 还允许"存下来但每次问一句"，可浏览器手里没有
+    // ETag/Last-Modified，就可能直接用旧的 —— 孩子那边会对着改过的界面奇怪地找不到新按钮。
+    res.writeHead(200, {
+      "Content-Type": type,
+      "Cache-Control": "no-store, no-cache, must-revalidate",
+      Pragma: "no-cache",
+      Expires: "0",
+      "X-Wolf-Build": BUILD,
+    });
     res.end(buf);
   });
 }
@@ -548,6 +558,7 @@ const server = http.createServer(async (req, res) => {
       // 进程指纹：连查两次 health 如果 instance 不同，说明背后有多个实例，
       // 而内存里的"同时只跑一局"锁跨实例根本不成立 —— 这是排查"台上一局还没演完"最快的线索
       instance: INSTANCE,
+      build: BUILD,
       limits: { perHour: MAX_PER_HOUR, perIpHour: MAX_PER_IP_HOUR, usedLastHour: hourStamps.length },
       stats: { calls: stats.calls, ok: stats.ok, failed: stats.failed },
       tts: ttsHealth(),

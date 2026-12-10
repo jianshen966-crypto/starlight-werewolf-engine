@@ -105,6 +105,10 @@
   .opt.wide{justify-content:center}
   .opt.primary{background:linear-gradient(180deg,rgba(255,214,120,.22),rgba(255,214,120,.1));border-color:rgba(255,214,120,.55)}
   .opt.danger{background:rgba(255,120,120,.14);border-color:rgba(255,140,140,.4)}
+  /* 麦克风入口要和"照着念"的按钮长得不一样：孩子得能一眼看出这是"自己开口"那条路 */
+  .opt.mic{background:linear-gradient(180deg,rgba(126,231,255,.16),rgba(126,231,255,.07));
+    border-color:rgba(126,231,255,.5);color:#dff6ff}
+  .opt.mic .ico{font-size:1.25em}
   .opt:disabled{opacity:.38;cursor:not-allowed}
 
   /* ---------- 遮罩屏 ---------- */
@@ -295,6 +299,8 @@ const dockTitle = $("dock-title"), dockSub = $("dock-sub"), dockBody = $("dock-b
 const narration = $("narration"), phasePill = $("phase-pill");
 
 let GID = null;
+const PAGE_V = "2026-12-10.16"; // 改页面时同步改一下；控制台里能看到孩子这台设备拿到的是哪一版
+console.log("[星月森林] 页面版本", PAGE_V);
 let MY_SEAT = 1;
 let MY_ROLE = null;
 let aliveSet = new Set();
@@ -360,28 +366,97 @@ async function playSpeech(text, voice, seatId) {
 /* ==================== 用孩子自己的声音说 ==================== */
 // 语音合成念出来的是"座位的声音"，不是孩子的声音。这一步让他在点完之后自己开口：
 // 录一小段（最多 6 秒，纯本地播放，不上传），直接用在自己这一句上。
-// 断网、拒绝麦克风、浏览器不支持 —— 任何一种失败都静默退回合成音，绝不卡住流程。
+// 断网、拒绝麦克风、浏览器不支持 —— 任何一种失败都退回合成音，绝不卡住流程。
 let micStream = null;
 let clipForNextSpeech = null;
 let clipAt = 0;
 const clipPlayer = new Audio();
-const MIC_OK = !!(navigator.mediaDevices && window.MediaRecorder);
+const HAS_GUM = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+const HAS_RECORDER = !!window.MediaRecorder;
+// 老 iPad（iPadOS 13 及更早）没有 MediaRecorder，但有音频上下文。
+// 早先的逻辑是"没有 MediaRecorder 就干脆不显示按钮"，结果孩子根本不知道有这个功能 ——
+// 现在改成：按钮永远在，能录就用最优方案，不能录就当场告诉他，然后照常继续说。
+const HAS_AUDIO_CTX = !!(window.AudioContext || window.webkitAudioContext);
 
-async function startRecording(maxMs = 6000) {
-  if (!micStream) micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+async function openMic() {
+  if (!micStream) {
+    if (!HAS_GUM) throw new Error("no-getusermedia");
+    micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  }
+  return micStream;
+}
+
+/** 方案 A：MediaRecorder（iOS 14.3+ / 桌面浏览器）→ { stop, done } */
+async function recordByRecorder(maxMs) {
+  const stream = await openMic();
   const chunks = [];
-  const rec = new MediaRecorder(micStream);
+  const mime = window.MediaRecorder.isTypeSupported && window.MediaRecorder.isTypeSupported("audio/mp4")
+    ? "audio/mp4"
+    : "";
+  const rec = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
   rec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
-  const blob = new Promise((resolve) => {
+  const done = new Promise((resolve) => {
     rec.onstop = () => resolve(new Blob(chunks, { type: rec.mimeType || "audio/webm" }));
   });
   rec.start();
   const timer = setTimeout(() => { try { if (rec.state !== "inactive") rec.stop(); } catch (e) {} }, maxMs);
-  const stop = () => {
-    clearTimeout(timer);
-    try { if (rec.state !== "inactive") rec.stop(); } catch (e) {}
+  const stop = () => { clearTimeout(timer); try { if (rec.state !== "inactive") rec.stop(); } catch (e) {} };
+  return { stop, done };
+}
+
+/** 方案 B：AudioContext 采 PCM，手写 44 字节 WAV 头（老 iPad 兜底）→ { stop, done } */
+async function recordByAudioContext(maxMs) {
+  const stream = await openMic();
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  const ctx = new Ctx();
+  const src = ctx.createMediaStreamSource(stream);
+  const node = ctx.createScriptProcessor(4096, 1, 1);
+  const chunks = [];
+  let frames = 0;
+  const cap = Math.floor((ctx.sampleRate * maxMs) / 1000);
+  node.onaudioprocess = (e) => {
+    if (frames >= cap) return;
+    const d = e.inputBuffer.getChannelData(0);
+    chunks.push(new Float32Array(d));
+    frames += d.length;
   };
-  return { stop, blob };
+  src.connect(node);
+  node.connect(ctx.destination); // 某些实现不接 destination 就不回调
+  let closed = false;
+  let resolveDone;
+  const done = new Promise((r) => { resolveDone = r; });
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    try { node.onaudioprocess = null; node.disconnect(); src.disconnect(); } catch (e) {}
+    const rate = ctx.sampleRate;
+    try { ctx.close(); } catch (e) {}
+    resolveDone(new Blob([toWav(chunks, rate)], { type: "audio/wav" }));
+  };
+  setTimeout(close, maxMs);
+  return { stop: close, done };
+}
+
+function toWav(chunks, sampleRate) {
+  let len = 0;
+  for (const c of chunks) len += c.length;
+  const buf = new ArrayBuffer(44 + len * 2);
+  const v = new DataView(buf);
+  const str = (o, s) => { for (let i = 0; i < s.length; i += 1) v.setUint8(o + i, s.charCodeAt(i)); };
+  str(0, "RIFF"); v.setUint32(4, 36 + len * 2, true); str(8, "WAVE");
+  str(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, sampleRate, true); v.setUint32(28, sampleRate * 2, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  str(36, "data"); v.setUint32(40, len * 2, true);
+  let off = 44;
+  for (const c of chunks) {
+    for (let i = 0; i < c.length; i += 1) {
+      const s = Math.max(-1, Math.min(1, c[i]));
+      v.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+      off += 2;
+    }
+  }
+  return buf;
 }
 
 function playClip(url) {
@@ -399,26 +474,37 @@ function playClip(url) {
 /** 录音按钮：录完把音频存给"下一句自己说的话"，然后照常提交 */
 function micButton(toBody, done) {
   const btn = document.createElement("button");
-  btn.className = "opt";
+  btn.className = "opt mic";
   btn.innerHTML = `<span class="ico">🎤</span><span>我自己说这句话</span>`;
   btn.onclick = async () => {
     btn.disabled = true;
+    dockTitle.textContent = "对着话筒说一遍";
+    dockSub.textContent = "说完点「我说完啦」，大家就能听见你的声音。";
+    dockBody.innerHTML = "";
+    let handle = null;
     try {
-      dockTitle.textContent = "对着话筒说一遍";
-      dockSub.textContent = "说完点「我说完啦」，大家就能听见你的声音。";
-      dockBody.innerHTML = "";
-      const { stop, blob } = await startRecording(6000);
-      const hear = addOpt({ text: "🔴 正在听你说…（最多 6 秒）", icon: "🎙", disabled: true, onClick: () => {} });
-      addOpt({ text: "我说完啦", icon: "✅", cls: "primary", onClick: () => stop() });
-      const recorded = await blob;
-      hear.disabled = true;
-      if (recorded && recorded.size > 1200) {
-        if (clipForNextSpeech) URL.revokeObjectURL(clipForNextSpeech);
-        clipForNextSpeech = URL.createObjectURL(recorded);
-        clipAt = Date.now();
-      }
+      handle = HAS_RECORDER ? await recordByRecorder(6000) : await recordByAudioContext(6000);
     } catch (e) {
-      // 没麦克风 / 被拒绝 / 不支持 —— 一句话都不说，直接照常提交
+      // 拿不到麦克风：不装死，明确告诉孩子，然后照常把这句话说出去
+      dockTitle.textContent = "这次用兔子的声音说";
+      dockSub.textContent =
+        e && e.name === "NotAllowedError"
+          ? "麦克风被关掉了。想自己说的话，去浏览器设置里允许麦克风，再试一次。"
+          : "这台设备现在不能录音。没关系，我用小兔子的声音帮你把这句话说出来。";
+      setTimeout(() => done(toBody()), 2400);
+      return;
+    }
+    addOpt({ text: "🔴 正在听你说…（最多 6 秒）", icon: "🎙", disabled: true, onClick: () => {} });
+    addOpt({ text: "我说完啦", icon: "✅", cls: "primary", onClick: () => handle.stop() });
+    const recorded = await handle.done;
+    if (recorded && recorded.size > 1200) {
+      if (clipForNextSpeech) URL.revokeObjectURL(clipForNextSpeech);
+      clipForNextSpeech = URL.createObjectURL(recorded);
+      clipAt = Date.now();
+      // 调试/自动化用：clipForNextSpeech 会被下一次播放消费掉，事后看不到，
+      // 所以另记一个只增不减的计数，测试才能判断"这次到底录到没有"。
+      window.__micClips = (window.__micClips || 0) + 1;
+      window.__micBytes = Math.max(window.__micBytes || 0, recorded.size);
     }
     done(toBody());
   };
@@ -426,7 +512,7 @@ function micButton(toBody, done) {
 }
 
 function canUseMic() {
-  return MIC_OK && !muted;
+  return !muted; // 设备支持与否不再决定"要不要显示"，只决定点下去之后能不能录
 }
 
 const queue = [];
@@ -981,43 +1067,67 @@ function finish(res) {
 }
 
 /* ==================== 开局 / 重开 ==================== */
+// 遇到"上一局还在台上"不再让孩子自己去关页面、掐时间：
+// 服务端在没人看的时候 4 秒就会把旧局收掉，这里隔 2.5 秒自动重试几次就行。
+// 重试是有上限的，而且每次都告诉孩子"在等什么"，不会出现点了没反应的情况。
+const START_RETRY_MS = 2500;
+const START_MAX_TRY = 5;
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+
 async function start() {
   unlockAudio();
   const btn = $("start-btn");
   btn.disabled = true;
-  $("start-status").textContent = "正在唤醒森林里的伙伴…";
-  try {
-    const r = await fetch("/api/play", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ seat: 1 }),
-    });
-    const data = await r.json();
-    if (!r.ok) {
-      $("start-status").textContent =
-        data.error === "busy"
-          ? "台上一局还开着。如果是你自己刚才那局，把那个页面关掉、等半分钟再来就好。"
-          : data.message || "暂时开不了新局，稍后再试。";
+  let started = null;
+  for (let attempt = 1; attempt <= START_MAX_TRY && !started; attempt += 1) {
+    $("start-status").textContent = attempt === 1 ? "正在唤醒森林里的伙伴…" : "上一局还在收尾，马上就好…";
+    let r;
+    let data;
+    try {
+      r = await fetch("/api/play", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ seat: 1 }),
+      });
+      data = await r.json();
+    } catch (e) {
+      $("start-status").textContent = "网络好像断了，检查一下再试。";
       btn.disabled = false;
       return;
     }
-    GID = data.id;
-    $("start-screen").hidden = true;
-    $("end-screen").hidden = true;
-    document.body.classList.remove("night");
-    phasePill.textContent = "准备开始";
-    rcOpen = false;
-    clearTimeout(rcFlipTimer);
-    clearTimeout(rcAutoTimer);
-    roleReveal.hidden = true;
-    roleMini.hidden = true;
-    aliveSet = new Set(SEATS.map((s) => s.id));
-    renderSeats();
-    connect();
-  } catch (e) {
-    $("start-status").textContent = "网络好像断了，检查一下再试。";
+    if (r.ok && data && data.id != null) {
+      started = data;
+      break;
+    }
+    if (data && data.error === "busy" && attempt < START_MAX_TRY) {
+      await sleepMs(START_RETRY_MS);
+      continue;
+    }
+    $("start-status").textContent =
+      data && data.error === "busy"
+        ? "刚才那一局还没收好，过半分钟再点一次就好。"
+        : (data && data.message) || "暂时开不了新局，稍后再试。";
     btn.disabled = false;
+    return;
   }
+  if (!started) {
+    $("start-status").textContent = "刚才那一局还没收好，过半分钟再点一次就好。";
+    btn.disabled = false;
+    return;
+  }
+  GID = started.id;
+  $("start-screen").hidden = true;
+  $("end-screen").hidden = true;
+  document.body.classList.remove("night");
+  phasePill.textContent = "准备开始";
+  rcOpen = false;
+  clearTimeout(rcFlipTimer);
+  clearTimeout(rcAutoTimer);
+  roleReveal.hidden = true;
+  roleMini.hidden = true;
+  aliveSet = new Set(SEATS.map((s) => s.id));
+  renderSeats();
+  connect();
 }
 
 function connect() {

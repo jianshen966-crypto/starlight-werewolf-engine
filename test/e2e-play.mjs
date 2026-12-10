@@ -116,6 +116,8 @@ const snap = () =>
       phase: document.getElementById('phase-pill').textContent,
       narration: (document.getElementById('narration').textContent || '').slice(0, 60),
       clip: typeof clipForNextSpeech !== 'undefined' ? !!clipForNextSpeech : 'n/a',
+      micClips: window.__micClips || 0,
+      micBytes: window.__micBytes || 0,
       mic: typeof canUseMic === 'function' ? canUseMic() : 'n/a'
     };
   })()`);
@@ -168,7 +170,9 @@ while (Date.now() - t0 < 260000 && steps < 400) {
           if (stopIdx >= 0) await clickOpt(stopIdx);
           await sleep(1500);
           const s4 = await snap();
-          log.push(`麦克风分支：录音后 clipForNextSpeech=${s4.clip}（${s4.clip === true ? "已拿到孩子的声音" : "没录到，已回退合成音"}）`);
+          // clipForNextSpeech 会被下一句播放消费掉，事后看它容易误判成"没录到"；
+          // 只用只增不减的计数来判断这次到底录到没有。
+          log.push(`麦克风分支：录到 ${s4.micClips} 段声音（${s4.micBytes} 字节）`);
           micTested = true;
           continue;
         }

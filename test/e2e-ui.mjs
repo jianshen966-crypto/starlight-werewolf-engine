@@ -144,6 +144,42 @@ await sleep(2500);
 const played = await ev(`({ clips: window.__clips, talkSeat: !!document.querySelector('.seat.talk') })`);
 check("播放队列走 clip 分支", played.clips >= 1, JSON.stringify(played));
 
+// ⑤ 老 iPad 兜底：没有 MediaRecorder 时必须能用 AudioContext 采出 WAV
+const wav = await ev(`(async () => {
+  try {
+    const h = await recordByAudioContext(1500);
+    const b = await h.done;
+    const head = await b.slice(0, 4).text();
+    return { type: b.type, bytes: b.size, head };
+  } catch (e) { return { error: String(e && e.message || e) }; }
+})()`);
+check("无 MediaRecorder 也能录（WAV）", wav && wav.bytes > 1200 && wav.head === "RIFF", JSON.stringify(wav));
+
+// ⑥ 上一局没人在看时，点开始应该自己重试成功，而不是卡住不动（就是截图里那个问题）
+const busy = await fetch(`http://127.0.0.1:${PORT}/api/play`, {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ seat: 1 }),
+});
+const busyBody = await busy.json();
+check("先占住一局（制造 busy）", busy.status === 201, String(busy.status));
+await ev(`document.getElementById('start-screen').hidden = false; document.getElementById('start-btn').disabled = false; true`);
+await ev(`document.getElementById('start-btn').click(); true`);
+let recovered = null;
+for (let i = 0; i < 40; i += 1) {
+  await sleep(500);
+  const s = await ev(`({ gid: GID, hidden: document.getElementById('start-screen').hidden, status: document.getElementById('start-status').textContent })`);
+  if (s && s.gid && s.hidden) { recovered = s; break; }
+  if (s && /半分钟/.test(s.status || "")) { recovered = s; break; }
+}
+check(
+  "被抓着的锁会自己让开（自动重试）",
+  !!(recovered && recovered.gid && recovered.hidden),
+  JSON.stringify(recovered)
+);
+if (recovered && recovered.gid) await fetch(`http://127.0.0.1:${PORT}/api/game/${recovered.gid}/leave`, { method: "POST" });
+await fetch(`http://127.0.0.1:${PORT}/api/game/${busyBody.id}/leave`, { method: "POST" });
+
 console.log("── 前端定点验证 ──");
 for (const o of out) console.log(`  ${o.ok ? "✓" : "×"} ${o.label}${o.detail ? `   ${o.detail}` : ""}`);
 console.log(`  页面错误 ${errors.length} 条`);
