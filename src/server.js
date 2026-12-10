@@ -25,6 +25,18 @@ const ASK_TIMEOUT_MS = Number(env("WOLF_ASK_TIMEOUT_MS", "180000"));
 // 小幽灵那一步只等 45 秒：他已经出局，不该让五个活人陪着一起等
 const GHOST_TIMEOUT_MS = Number(env("WOLF_GHOST_TIMEOUT_MS", "45000"));
 
+// ---- 僵尸局回收 ----
+// 全局只有一把"同时只跑一局"的锁。页面关掉、iPad 息屏、或者干脆是上一轮遗留的对局，
+// 都会让这局继续用 AI 兜底演下去（每一步还等满 180 秒超时），锁一直不放 ——
+// 下一个人点开始就只会看到"台上一局还没演完"。所以必须主动判死：
+//   1. 没有任何 SSE 观众超过 60 秒 —— 客户端不在了，这局没有意义；
+//   2. 页面发过 leave 信标（关页/刷新）并过了 3 秒宽限期；
+//   3. 单局硬上限 20 分钟 —— 正常一局 2~4 分钟，跑这么久一定是出了问题。
+const NO_VIEWER_MS = Number(env("WOLF_NO_VIEWER_MS", "60000"));
+const LEAVE_GRACE_MS = Number(env("WOLF_LEAVE_GRACE_MS", "3000"));
+const HARD_LIMIT_MS = Number(env("WOLF_GAME_HARD_LIMIT_MS", "1200000"));
+const REAP_INTERVAL_MS = Number(env("WOLF_REAP_INTERVAL_MS", "5000"));
+
 const keyReady = hasKey() && !looksPlaceholder(env("DEEPSEEK_API_KEY"));
 const mode = keyReady ? "model" : "mock";
 
@@ -55,6 +67,7 @@ let runningId = null;
 
 const nowIso = () => new Date().toISOString();
 const rid = () => Math.random().toString(36).slice(2, 10);
+const INSTANCE = { id: rid(), pid: process.pid, bootAt: nowIso() };
 
 function prune() {
   const cutoff = Date.now() - GAME_TTL_MS;
@@ -71,6 +84,53 @@ function prune() {
     else ipStamps.delete(ip);
   }
 }
+
+/** 判死：这局还值得继续演吗 */
+function whyStale(g, now = Date.now()) {
+  if (!g) return "missing";
+  if (now - g.createdAt > HARD_LIMIT_MS) return "hard-limit";
+  if (g.leaveAt && now - g.leaveAt > LEAVE_GRACE_MS) return "client-left";
+  if (!g.listeners.size && g.silentSince && now - g.silentSince > NO_VIEWER_MS) return "no-viewer";
+  return null;
+}
+
+/**
+ * 把一局判死并立刻松开"同时只跑一局"的锁。
+ * 锁先释放、游戏循环稍后自己退出（它会在下一个 checkAbort 抛 ABORTED）——
+ * 绝不能等它自然演完，那样下一个人还得干等好几分钟。
+ */
+function abortGame(g, why) {
+  if (!g || g.aborted) return;
+  g.aborted = true;
+  g.status = "abandoned";
+  g.phase = "abandoned";
+  g.abortReason = why;
+  if (runningId === g.id) runningId = null;
+  // 把挂着的那一问叫醒，让主循环走到下一个 checkAbort
+  if (g.pending && g.pending.resolve) {
+    const { resolve, timer } = g.pending;
+    g.pending = null;
+    clearTimeout(timer);
+    resolve(null);
+  }
+  console.log(`[回收] 第 ${g.id} 局判死（${why}），已释放开局锁`);
+  try {
+    broadcast(g, { type: "abandoned", reason: why });
+  } catch {}
+}
+
+/** 每 5 秒巡检一次：僵尸局不放锁，下一个孩子就永远开不了局 */
+function reap() {
+  const g = runningId ? games.get(runningId) : null;
+  if (runningId && !g) {
+    runningId = null;
+    return;
+  }
+  if (!g) return;
+  const why = whyStale(g);
+  if (why) abortGame(g, why);
+}
+setInterval(reap, REAP_INTERVAL_MS).unref?.();
 
 function clientIp(req) {
   const f = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
@@ -284,6 +344,13 @@ async function startGame(req, res, { human = false, seat = 1 } = {}) {
 
   if (runningId) {
     const g = games.get(runningId);
+    // 先看这局是不是已经判死了（客户端早就不在）；是就先回收再照常开新局，
+    // 不能让孩子对着"台上一局还没演完"干等一个已经没人在看的对局。
+    const why = whyStale(g);
+    if (why) abortGame(g, why);
+  }
+  if (runningId) {
+    const g = games.get(runningId);
     send(res, 429, {
       error: "busy",
       message: "台上一局还没演完，稍等一下再开。",
@@ -313,6 +380,9 @@ async function startGame(req, res, { human = false, seat = 1 } = {}) {
     startedAt: nowIso(),
     events: [],
     listeners: new Set(),
+    silentSince: Date.now(), // 开局即计时：60 秒内没有 SSE 连上来，说明客户端根本没接住这局
+    leaveAt: null, // 页面发过 leave 信标（关页/刷新）的时刻
+    aborted: false,
     pending: null,
     spoken: new Set(),
     result: null,
@@ -332,6 +402,7 @@ async function startGame(req, res, { human = false, seat = 1 } = {}) {
         quiet: true,
         humanSeat: g.seat,
         askHuman: human ? makeAsker(g) : null,
+        isAborted: () => g.aborted,
         onEvent: (ev) => {
           if (ev.type === "phase") g.phase = `${ev.phase}-${ev.day}`;
           // 台词一产生就先合成，等前端来取时已经在缓存里，听感上几乎无等待
@@ -378,12 +449,19 @@ async function startGame(req, res, { human = false, seat = 1 } = {}) {
       g.phase = "done";
       broadcast(g, { type: "result", ...g.result });
     } catch (e) {
-      g.status = "error";
-      g.error = e.message;
-      broadcast(g, { type: "error", message: e.message });
+      if (e && e.code === "ABORTED") {
+        g.status = "abandoned";
+        g.phase = "abandoned";
+      } else {
+        g.status = "error";
+        g.error = e.message;
+        broadcast(g, { type: "error", message: e.message });
+      }
     } finally {
       if (g.pending && g.pending.resolve) g.pending.resolve(null);
-      runningId = null;
+      // 只清自己那把锁。判死时锁已经被释放、新一局可能已经占了位，
+      // 这里若无条件置空，就会把新局的锁一起抹掉（两局并行跑）。
+      if (runningId === g.id) runningId = null;
     }
   })();
 }
@@ -435,6 +513,9 @@ const server = http.createServer(async (req, res) => {
       keyMasked: keyReady ? maskKey(env("DEEPSEEK_API_KEY")) : "",
       keySource: envInfo.loaded ? path.basename(envInfo.loaded) : "环境变量",
       running: runningId,
+      // 进程指纹：连查两次 health 如果 instance 不同，说明背后有多个实例，
+      // 而内存里的"同时只跑一局"锁跨实例根本不成立 —— 这是排查"台上一局还没演完"最快的线索
+      instance: INSTANCE,
       limits: { perHour: MAX_PER_HOUR, perIpHour: MAX_PER_IP_HOUR, usedLastHour: hourStamps.length },
       stats: { calls: stats.calls, ok: stats.ok, failed: stats.failed },
       tts: ttsHealth(),
@@ -497,6 +578,18 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // 页面关掉/刷新时发来的信标（navigator.sendBeacon）。收到就判死，
+  // 不必等 60 秒"没观众"——孩子关页之后，那一局只会在后台空烧 token。
+  const leave = p.match(/^\/api\/game\/([\w]+)\/leave$/);
+  if (leave && req.method === "POST") {
+    const g = games.get(leave[1]);
+    if (g && g.status === "running") {
+      g.leaveAt = g.leaveAt || Date.now();
+      if (!g.listeners.size) g.silentSince = g.silentSince || Date.now();
+    }
+    return send(res, 200, { ok: true });
+  }
+
   const m = p.match(/^\/api\/game\/([\w]+)(\/stream)?$/);
   if (m) {
     const g = games.get(m[1]);
@@ -523,6 +616,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (g.status === "done" && g.result) res.write(`data: ${JSON.stringify({ type: "result", ...g.result })}\n\n`);
     g.listeners.add(res);
+    g.silentSince = null; // 有人回来看了，回收计时清零
 
     const beat = setInterval(() => {
       try {
@@ -535,6 +629,8 @@ const server = http.createServer(async (req, res) => {
     req.on("close", () => {
       clearInterval(beat);
       g.listeners.delete(res);
+      // 最后一个观众走了，开始计时；60 秒内没人回来就判死
+      if (!g.listeners.size) g.silentSince = Date.now();
     });
     return;
   }
@@ -549,4 +645,10 @@ server.listen(PORT, "0.0.0.0", () => {
   if (keyReady) console.log(`  Key ：${maskKey(env("DEEPSEEK_API_KEY"))} · 来源：${envInfo.loaded ? path.basename(envInfo.loaded) : "环境变量"}`);
   console.log(`  限流：全局 ${MAX_PER_HOUR} 局/小时 · 单设备 ${MAX_PER_IP_HOUR} 局/小时 · 同时只跑 1 局`);
   console.log(`  等待：孩子每步最多 ${Math.round(ASK_TIMEOUT_MS / 1000)} 秒，超时由 AI 兜底`);
+  console.log(
+    `  回收：没人在看 ${Math.round(NO_VIEWER_MS / 1000)} 秒 / 关页 ${Math.round(LEAVE_GRACE_MS / 1000)} 秒 / 单局上限 ${Math.round(
+      HARD_LIMIT_MS / 60000
+    )} 分钟（僵尸局自动放开开局锁）`
+  );
+  console.log(`  实例：${INSTANCE.id} · pid ${INSTANCE.pid}`);
 });

@@ -938,6 +938,16 @@ function handle(ev) {
       closeDock();
       break;
 
+    case "abandoned":
+      // 这一局被判死了（页面关太久 / 没人看）：不要停在半局，直接把孩子送回开局页
+      closeDock();
+      phasePill.textContent = "这一局收起来啦";
+      $("start-screen").hidden = false;
+      $("start-btn").disabled = false;
+      $("start-status").textContent = "";
+      enqueue({ kind: "say", text: "这一局先收起来啦，我们重新开一局吧。", voice: "narrator" });
+      break;
+
     case "act_ack":
       closeDock();
       break;
@@ -988,7 +998,10 @@ async function start() {
     });
     const data = await r.json();
     if (!r.ok) {
-      $("start-status").textContent = data.message || "暂时开不了新局，稍后再试。";
+      $("start-status").textContent =
+        data.error === "busy"
+          ? "台上一局还开着。如果是你自己刚才那局，把那个页面关掉、等半分钟再来就好。"
+          : data.message || "暂时开不了新局，稍后再试。";
       btn.disabled = false;
       return;
     }
@@ -1026,6 +1039,20 @@ function connect() {
 }
 
 $("start-btn").onclick = start;
+// 关页/刷新时告诉服务端"我走了"：否则那一局会在后台继续用 AI 兜底演下去，
+// 而"同时只跑一局"的锁一直不放 —— 下次点开始就只会看到"台上一局还没演完"。
+// sendBeacon 是唯一能在页面卸载时可靠送达的方式（fetch 会被浏览器取消）。
+window.addEventListener("pagehide", () => {
+  if (!GID) return;
+  const url = `/api/game/${GID}/leave`;
+  try {
+    if (navigator.sendBeacon) {
+      navigator.sendBeacon(url, new Blob([JSON.stringify({ gid: GID })], { type: "application/json" }));
+    } else {
+      fetch(url, { method: "POST", keepalive: true, headers: { "Content-Type": "application/json" }, body: "{}" });
+    }
+  } catch (e) {}
+});
 $("again-btn").onclick = () => {
   $("end-screen").hidden = true;
   if (es) es.close();

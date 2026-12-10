@@ -56,6 +56,22 @@ node test/fake-llm.mjs
 
 药水**不按夜数锁**：第 1 夜两瓶都能用。孩子局真正的难点是"敢不敢做决定"，不是"够不够格"，锁夜数只会让前两夜变成空转。
 
+### 僵尸局回收（"台上一局还没演完"的根因）
+
+服务端全局只有一把"同时只跑一局"的锁。页面关掉、iPad 息屏、上一轮遗留的对局，都会让这局**继续用 AI 兜底演下去**（每一步还等满 180 秒超时），锁一直不放 —— 下一个人点开始就只会看到「台上一局还没演完」。手机关页那一刻并不会有任何通知，所以必须主动判死：
+
+| 判死条件 | 默认值 | 环境变量 |
+|---|---|---|
+| 没有任何 SSE 观众 | 60 秒 | `WOLF_NO_VIEWER_MS` |
+| 页面发过 leave 信标（关页/刷新） | 3 秒宽限 | `WOLF_LEAVE_GRACE_MS` |
+| 单局硬上限 | 20 分钟 | `WOLF_GAME_HARD_LIMIT_MS` |
+
+判死时**先松锁再收拾残局**：`abortGame()` 立刻把 `runningId` 置空，被挂起的那一问 resolve(null)，主循环在下一个 `checkAbort()` 抛 `ABORTED` 自己退出（`playGame({ isAborted })`）。绝不能等它自然演完，那样下一个人还得干等好几分钟。
+
+两个配套细节：`finally` 里清锁必须按 `id` 比对，否则已判死那局的收尾会把**新局**的锁一起抹掉（两局并行）；前端 `pagehide` 用 `navigator.sendBeacon` 打 `/api/game/:id/leave`，这是页面卸载时唯一可靠的送达方式。
+
+回归：`node test/stale-lock.mjs`（自起服务 + 假模型地址，零成本，7 项断言）。
+
 
 ## 云端服务
 
@@ -130,6 +146,7 @@ test/fake-llm.mjs 假服务自检
 test/human-mock.mjs 孩子局回归（不调模型）：事实闸门 + 发言顺序打散 + 小幽灵位 + 主角不发平民
 test/e2e-play.mjs  无头 Chrome 真跑一局（带假麦克风），验证前端全链路与 JS 报错
 test/e2e-rolecard.mjs 身份卡定点验证：翻牌 → 收好 → 飞到最左侧 → 小卡回看 → 坞弹出让位
+test/stale-lock.mjs 僵尸局回收回归：占锁被拦 / 无人看放锁 / leave 信标 / 新局锁不被误清
 ```
 
 `game.js` 的主循环只有一份，CLI 与 HTTP 共用：多传一个 `onEvent` 回调就把每一步推给 SSE，

@@ -96,6 +96,10 @@ export async function playGame({
   onEvent = null,
   humanSeat = null,
   askHuman = null,
+  // 外部中止信号：孩子的页面关掉了 / 这一局没人看 / 跑太久了。
+  // 没有这条，一局失去客户端的游戏会继续用 AI 兜底演下去（每一步还等 180 秒超时），
+  // 而那把"同时只跑一局"的锁一直不放 —— 下一个人点开始只会看到"台上一局还没演完"。
+  isAborted = null,
 } = {}) {
   const log = (...a) => {
     if (!quiet) console.log(...a);
@@ -105,13 +109,25 @@ export async function playGame({
   const seat = humanSeat == null ? null : Number(humanSeat);
   const isHuman = (a) => seat != null && a.player.id === seat;
 
+  const checkAbort = () => {
+    if (typeof isAborted === "function" && isAborted()) {
+      const err = new Error("game aborted");
+      err.code = "ABORTED";
+      throw err;
+    }
+  };
+
   // 问孩子要一个决定；没人应答（超时/断线）就退回 fallback，绝不阻塞全场
   const humanChoice = async (payload, fallback = null) => {
     if (!askHuman) return fallback;
+    checkAbort();
     try {
       const r = await askHuman(payload);
+      // 醒来立刻再查一次：等待期间被判"没人在看"的话，不必再把这局演下去
+      checkAbort();
       return r == null ? fallback : r;
-    } catch {
+    } catch (e) {
+      if (e && e.code === "ABORTED") throw e;
       return fallback;
     }
   };
@@ -150,6 +166,7 @@ export async function playGame({
   let winner = null;
   let seerVotedOut = false; // 验收指标：预言家是不是被好人自己投出去的
   for (let d = 1; d <= maxDays && !winner; d += 1) {
+    checkAbort();
     state.day = d;
     state.nightTarget = null;
     state.lastNightDeaths = [];
@@ -343,6 +360,7 @@ export async function playGame({
     emit({ type: "order", day: d, order: speakers.map((a) => ({ id: a.player.id, name: a.player.name, ghost: a === ghost })) });
 
     for (const a of speakers) {
+      checkAbort();
       const isGhost = a === ghost;
       const t0 = Date.now();
       let r;
