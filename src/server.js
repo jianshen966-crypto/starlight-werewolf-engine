@@ -230,6 +230,21 @@ function narrationFor(ev) {
       if (ev.action === "save") return { text: "好的，你用解药救了他。", voice: "narrator" };
       if (ev.action === "poison") return { text: "好的，今晚他会睡着。", voice: "narrator" };
       return { text: "好的，今晚先不用药水。", voice: "narrator" };
+    case "vote": {
+      // 投票必须说结果：孩子投完票如果什么都没听见，会以为按钮没生效
+      const cnt = new Map();
+      (ev.votes || []).forEach((v) => {
+        if (v.target) cnt.set(v.target, (cnt.get(v.target) || 0) + 1);
+      });
+      const rank = [...cnt.entries()].sort((a, b) => b[1] - a[1]);
+      if (!rank.length) return { text: "没有人投票，今天大家都不用去休息。", voice: "narrator" };
+      const line = rank.map(([id, n]) => `${id} 号 ${n} 票`).join("，");
+      const tie = ev.runoff ? `……${ev.tie.join("、")} 号得票一样多，大家又重投了一次。` : "";
+      if (ev.out == null) {
+        return { text: `投票结束：${line}。${tie}这次还是没有人去休息。`, voice: "narrator" };
+      }
+      return { text: `投票结束：${line}。${tie}`, voice: "narrator" };
+    }
     case "out":
       return {
         text: `${ev.id}号 ${ev.name} 被大家投票去休息了，他的身份是${ev.roleLabel}！`,

@@ -27,8 +27,9 @@ function applyClaim(agents, speaker, claim, state) {
   if (prev.length === 0) {
     state.claims.push({ day, claimant: speaker.player.id, ...claim });
     for (const o of others) {
-      o.belief[claim.target] = Math.min(100, o.suspicionOf(claim.target) + (claim.verdict === "wolf" ? 32 : -20));
-      o.belief[speaker.player.id] = Math.max(0, o.suspicionOf(speaker.player.id) - 14);
+      // 报验是场上唯一真线索：信任要给足，否则狼人一句"他说话绕"就能盖过去
+      o.belief[claim.target] = Math.min(100, o.suspicionOf(claim.target) + (claim.verdict === "wolf" ? 45 : -25));
+      o.belief[speaker.player.id] = Math.max(0, o.suspicionOf(speaker.player.id) - 30);
     }
     return;
   }
@@ -187,6 +188,18 @@ export async function playGame({
         r = await humanChoice({ type: "seerCheck", day: d, id: seer.player.id, candidates: seatList(pool) });
       } else {
         r = await seer.nightAction(state, "seerCheck");
+        // 儿童局新手保护：第 1 夜 AI 预言家保底查中一只小狼。
+        // 6 人 2 狼局第一夜查中狼只有 2/5，报「好人是 X」对投票零指引，
+        // 孩子第 1 天只能凭感觉乱投，游戏还没开始就输掉了。
+        // 孩子自己坐预言家时不干预 —— 那是他的判断，不能替他改。
+        if (d === 1) {
+          const wolfPool = players.filter((p) => p.alive && p.role === "狼人" && p.id !== seer.player.id);
+          const chosen = players.find((p) => p.id === Number(r && r.target) && p.alive);
+          if (wolfPool.length && (!chosen || chosen.role !== "狼人")) {
+            const guided = wolfPool[Math.floor(Math.random() * wolfPool.length)];
+            r = { ...r, target: guided.id, guided: true };
+          }
+        }
       }
       const t = players.find((p) => p.id === Number(r && r.target) && p.alive && p.id !== seer.player.id);
       if (t) {
@@ -385,6 +398,7 @@ export async function playGame({
     let outId = result.top;
     let tieNote = "";
 
+    let revotes = [];
     if (outId == null && result.tie.length > 1) {
       // 平票时优先尊重孩子那一票：他不该因为"大人随机"而白选一次
       const humanBallot = votes.find((v) => v.human);
@@ -393,10 +407,31 @@ export async function playGame({
         tieNote = `（${result.tie.join("、")} 号平票，这次听小主角的）`;
       } else {
         tieNote = `（${result.tie.join("、")} 号平票，重投一次）`;
-        const revotes = await Promise.all(
+        const tieSeats = result.tie
+          .map((id) => players.find((p) => p.id === id))
+          .filter(Boolean)
+          .map((p) => ({ id: p.id, name: p.name }));
+        revotes = await Promise.all(
           alive
             .filter((a) => !result.tie.includes(a.player.id))
             .map(async (a) => {
+              if (isHuman(a)) {
+                // 重投也必须问孩子：他不在平票名单里，不等于可以让 AI 替他改票
+                const picked = await humanChoice({
+                  type: "vote",
+                  day: d,
+                  id: a.player.id,
+                  candidates: tieSeats,
+                  runoff: true,
+                  tie: result.tie.slice(),
+                });
+                const lid = Number(picked && picked.vote);
+                return {
+                  voter: a.player.id,
+                  target: result.tie.includes(lid) ? lid : result.tie[0],
+                  human: true,
+                };
+              }
               const r = await a.vote(state);
               let v = r.vote;
               if (!result.tie.includes(v)) v = result.tie[0];
@@ -420,6 +455,8 @@ export async function playGame({
       day: d,
       votes: votes.map((v) => ({ voter: v.voter, target: v.target, human: !!v.human })),
       tie: result.tie,
+      runoff: revotes.length > 0,
+      revotes: revotes.map((v) => ({ voter: v.voter, target: v.target, human: !!v.human })),
       out: outId,
       note: tieNote,
     });

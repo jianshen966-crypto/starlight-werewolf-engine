@@ -25,6 +25,16 @@
   body.night #stage{filter:brightness(.62) saturate(.82) hue-rotate(-6deg)}
   body.night #veil{opacity:1}
 
+  /* ---------- 投票结果条 ---------- */
+  #vote-bar{position:fixed;left:50%;top:calc(56px + env(safe-area-inset-top));transform:translate(-50%,-8px);
+    max-width:min(560px,88vw);padding:8px 16px;border-radius:12px;background:rgba(10,14,30,.9);
+    border:1px solid rgba(255,255,255,.2);color:#f4f1e8;text-align:center;
+    font-size:clamp(13px,1.7vmin,16px);opacity:0;transition:opacity .3s,transform .3s;
+    pointer-events:none;z-index:6;box-shadow:0 8px 24px rgba(0,0,0,.35)}
+  #vote-bar.show{opacity:1;transform:translate(-50%,0)}
+  #vote-bar b{font-weight:600;letter-spacing:.02em}
+  #vote-bar span{display:block;margin-top:3px;font-size:clamp(11px,1.5vmin,13px);color:rgba(244,241,232,.62)}
+
   /* ---------- 座位 ---------- */
   #seats{position:fixed;inset:0}
   .seat{position:absolute;transform:translate(-50%,-50%);display:flex;flex-direction:column;align-items:center;
@@ -441,7 +451,13 @@ function showAsk(p) {
     }
 
     if (kind === "vote") {
-      openDock("投出你的一票", "点一下你最怀疑的小伙伴，票最多的人要去休息。");
+      const runoff = !!p.runoff;
+      openDock(
+        runoff ? "平票啦，再投一次" : "投出你的一票",
+        runoff
+          ? "刚才有两个小伙伴票数一样多，这次只能在他们中间选一个。"
+          : "点一下你最怀疑的小伙伴，票最多的人要去休息。"
+      );
       seatPicker((p.candidates || []).map((c) => c.id), (id) => `就投 ${id} 号`, (id) => ({ type: "vote", vote: id }), done,
         () => ({ type: "vote", skip: true }));
       return;
@@ -500,6 +516,20 @@ function seatPicker(ids, label, toBody, done, onEmpty) {
 }
 
 
+
+let voteBarEl = null;
+function showVoteBar(text, sub) {
+  if (!voteBarEl) {
+    voteBarEl = document.createElement("div");
+    voteBarEl.id = "vote-bar";
+    document.body.appendChild(voteBarEl);
+  }
+  voteBarEl.innerHTML = `<b>${text}</b>${sub ? `<span>${sub}</span>` : ""}`;
+  voteBarEl.classList.add("show");
+  clearTimeout(showVoteBar._t);
+  showVoteBar._t = setTimeout(() => voteBarEl.classList.remove("show"), 7000);
+}
+
 /* ==================== 事件处理 ==================== */
 function handle(ev) {
   switch (ev.type) {
@@ -551,8 +581,16 @@ function handle(ev) {
       break;
 
     case "vote": {
-      const map = (ev.votes || []).filter((v) => v.target).map((v) => `${v.voter}→${v.target}`);
-      if (map.length) console.info("[投票]", map.join(" "), ev.note || "");
+      const cnt = new Map();
+      (ev.votes || []).filter((v) => v.target).forEach((v) => cnt.set(v.target, (cnt.get(v.target) || 0) + 1));
+      const rank = [...cnt.entries()].sort((a, b) => b[1] - a[1]);
+      if (rank.length) {
+        showVoteBar(
+          rank.map(([id, n]) => `${id} 号 ${n} 票`).join("  ·  "),
+          ev.runoff ? "平票，重投了一次" : ev.out == null ? "这次没有人去休息" : ""
+        );
+      }
+      if (ev.say) enqueue({ kind: "say", text: ev.say, voice: ev.voice || "narrator" });
       break;
     }
 
